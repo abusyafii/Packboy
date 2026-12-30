@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" shape-rendering="geometricPrecision">
+  <defs>
+    <linearGradient id="gb-bg3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22242A"/>
+      <stop offset="100%" stop-color="#0B0C0F"/>
+    </linearGradient>
+    <linearGradient id="gb-stem3" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#9CA3AF"/>
+      <stop offset="100%" stop-color="#3F444E"/>
+    </linearGradient>
+    <linearGradient id="gb-bowl3" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F3F4F6"/>
+      <stop offset="65%" stop-color="#9CA3AF"/>
+      <stop offset="100%" stop-color="#525866"/>
+    </linearGradient>
+    <linearGradient id="gb-bar3" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#DC2626"/>
+      <stop offset="100%" stop-color="#881313"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#gb-bg3)"/>
+  <rect x="34" y="26" width="20" height="76" rx="8" fill="url(#gb-stem3)"/>
+  <path d="M44 26 H72 C88 26 98 36 98 51 C98 66 88 76 72 76 H44 V58 H70 C76 58 80 55 80 51 C80 47 76 44 70 44 H44 Z" fill="url(#gb-bowl3)"/>
+  <rect x="62" y="84" width="30" height="12" rx="6" fill="url(#gb-bar3)"/>
+</svg>

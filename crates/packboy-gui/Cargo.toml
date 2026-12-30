@@ -1,0 +1,17 @@
+[package]
+name = "packboy-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Packboy native Linux dark-mode desktop compressor"
+
+[[bin]]
+name = "packboy-gui"
+path = "src/main.rs"
+
+[dependencies]
+iced = { version = "0.13", features = ["tokio", "advanced", "image", "wgpu", "tiny-skia"] }
+packboy-core = { path = "../packboy-core" }
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+tokio = { version = "1.42", features = ["rt-multi-thread", "sync", "time"] }

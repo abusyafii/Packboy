@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/packboy-core",
+    "crates/packboy-cli",
+    "crates/packboy-gui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.86"
+license = "GPL-3.0-only"
+authors = ["Packboy Contributors"]
+description = "Hyper-adaptive lossless file compressor for Linux with global deduplication, context-mixing, and self-healing ECC"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[patch.crates-io]
+iced_winit = { path = "vendor/iced_winit" }

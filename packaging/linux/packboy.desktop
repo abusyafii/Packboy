@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Packboy
+GenericName=Lossless File Compressor
+Comment=Hyper-adaptive lossless file compressor with global deduplication, CM-Singularity, and Reed-Solomon self-healing
+Exec=packboy-gui %F
+Icon=packboy
+StartupWMClass=packboy
+Terminal=false
+Categories=Utility;Archiving;Compression;
+MimeType=application/x-packboy;application/zip;application/zstd;
+StartupNotify=false
