@@ -228,6 +228,26 @@ pub fn decompress_superblock(
         ));
     }
 
+    decompress_superblock_plaintext(
+        codec,
+        transform,
+        payload,
+        transformed_len,
+        expected_raw_len,
+        expected_raw_blake3,
+    )
+}
+
+/// Decompresses an already-authenticated (decrypted) compressed superblock payload, reverses its
+/// pre-conditioning transform, and verifies its uncompressed BLAKE3 hash.
+pub fn decompress_superblock_plaintext(
+    codec: CodecId,
+    transform: TransformKind,
+    payload: &[u8],
+    transformed_len: usize,
+    expected_raw_len: usize,
+    expected_raw_blake3: &[u8; 32],
+) -> Result<Vec<u8>> {
     // 2. Decode entropy stream.
     let decoded = match codec {
         CodecId::Store => payload.to_vec(),

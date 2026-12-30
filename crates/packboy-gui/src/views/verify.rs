@@ -2,7 +2,8 @@ use crate::app::{Message, PackboyApp};
 use crate::views::compress::{error_strip, metric_tile};
 use crate::{logo, theme};
 use iced::widget::{
-    button, column, container, horizontal_rule, progress_bar, row, scrollable, text, Space,
+    button, column, container, horizontal_rule, progress_bar, row, scrollable, text, text_input,
+    Space,
 };
 use iced::{Alignment, Element, Length};
 
@@ -15,17 +16,22 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
             theme::ACCENT_BLOOD_TEXT
         };
 
-        let headline = if healthy && report.repaired_superblocks > 0 {
+        let headline = if healthy
+            && (report.repaired_superblocks > 0 || report.metadata_repaired > 0)
+        {
             format!(
-                "HEALED: Repaired {} superblock(s) ({} shard(s))",
-                report.repaired_superblocks, report.repaired_shards
+                "HEALED: Repaired {} superblock(s), {} metadata block(s) ({} shard(s))",
+                report.repaired_superblocks, report.metadata_repaired, report.repaired_shards
             )
         } else if healthy {
-            "HEALTHY: 100% BLAKE3 verified, zero corruption".to_string()
+            "HEALTHY: 100% BLAKE3 verified (header, blocks, footer & trailer intact)".to_string()
         } else {
+            let meta_issues = usize::from(!report.header_valid)
+                + usize::from(!report.footer_valid)
+                + usize::from(!report.trailer_valid);
             format!(
-                "CORRUPTED: {} damaged superblock(s) detected",
-                report.corrupted_superblocks
+                "CORRUPTED: {} damaged superblock(s), {} metadata issue(s) detected",
+                report.corrupted_superblocks, meta_issues
             )
         };
 
@@ -76,8 +82,13 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
                         theme::ACCENT_TITANIUM
                     ),
                     metric_tile(
-                        "ECC",
-                        if report.ecc_enabled { "Enabled" } else { "Off" }.into(),
+                        "Protection",
+                        match (report.encrypted, report.ecc_enabled) {
+                            (true, true) => "Encrypted · ECC ON".into(),
+                            (true, false) => "Encrypted · ECC Off".into(),
+                            (false, true) => "ECC Enabled".into(),
+                            (false, false) => "BLAKE3 Only".into(),
+                        },
                         theme::TEXT_SECONDARY
                     ),
                 ]
@@ -152,12 +163,49 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
         .width(Length::Fixed(150.0))
         .style(theme::secondary_button);
 
-    if app.verify_archive.is_some() && app.active_job.is_none() {
+    if app.can_start_verify() {
         verify_btn = verify_btn.on_press(Message::StartVerify);
         repair_btn = repair_btn.on_press(Message::StartRepair);
     }
 
     let mut page = column![top_body].width(Length::Fill).height(Length::Fill);
+
+    if app.verify_is_encrypted() && app.active_job.is_none() {
+        let show_label = if app.show_verify_password {
+            "Hide"
+        } else {
+            "Show"
+        };
+        page = page
+            .push(horizontal_rule(1).style(theme::divider_style))
+            .push(
+                container(
+                    row![
+                        text("PASSWORD").size(10).color(theme::TEXT_MUTED),
+                        text_input(
+                            "Enter password for encrypted .pboy archive...",
+                            &app.verify_password_input
+                        )
+                        .on_input(Message::VerifyPasswordChanged)
+                        .on_submit(Message::StartVerify)
+                        .secure(!app.show_verify_password)
+                        .padding([6, 10])
+                        .size(12)
+                        .width(Length::Fill)
+                        .style(theme::dark_input_style),
+                        button(text(show_label).size(11))
+                            .padding([6, 12])
+                            .style(theme::secondary_button)
+                            .on_press(Message::ToggleShowVerifyPassword),
+                    ]
+                    .spacing(10)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 20])
+                .width(Length::Fill)
+                .style(theme::workspace_style),
+            );
+    }
 
     if let Some(err) = &app.error_message {
         page = page

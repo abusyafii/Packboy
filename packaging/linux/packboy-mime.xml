@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-packboy">
+    <comment>Packboy Lossless Archive</comment>
+    <comment xml:lang="id">Arsip Lossless Packboy</comment>
+    <magic priority="60">
+      <match type="string" offset="0" value="PBOY\x00\x01\x00\x00"/>
+    </magic>
+    <glob pattern="*.pboy"/>
+    <icon name="application-x-packboy"/>
+    <generic-icon name="package-x-generic"/>
+  </mime-type>
+</mime-info>

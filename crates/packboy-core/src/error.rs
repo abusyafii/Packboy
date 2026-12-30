@@ -41,6 +41,15 @@ pub enum PackboyError {
     #[error("ZIP archive error: {0}")]
     Zip(#[from] zip::result::ZipError),
 
+    #[error("Archive is encrypted; a password is required")]
+    PasswordRequired,
+
+    #[error("Decryption failed: wrong password or corrupted encrypted archive")]
+    DecryptionFailed,
+
+    #[error("Cryptography error: {0}")]
+    Crypto(String),
+
     #[error("{0}")]
     Other(String),
 }

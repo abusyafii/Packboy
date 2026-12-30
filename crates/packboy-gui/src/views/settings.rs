@@ -1,6 +1,8 @@
 use crate::app::{Message, PackboyApp};
 use crate::theme;
-use iced::widget::{button, column, container, horizontal_rule, row, scrollable, text, toggler, Space};
+use iced::widget::{
+    button, column, container, horizontal_rule, row, scrollable, text, text_input, toggler, Space,
+};
 use iced::{Alignment, Element, Length};
 use packboy_core::profile::{ArchiveFormat, Profile};
 
@@ -125,8 +127,28 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
                 .style(theme::matte_toggler_style)
                 .into(),
         ),
+        setting_row(
+            "Respect .gitignore Files",
+            "Skip ignored files and build directories when compressing folders",
+            toggler(s.respect_gitignore)
+                .on_toggle(Message::SetRespectGitignore)
+                .size(18)
+                .style(theme::matte_toggler_style)
+                .into(),
+        ),
+        setting_row(
+            "Exclude Patterns",
+            "Comma-separated globs to skip (e.g. target/, node_modules/, *.tmp)",
+            text_input("e.g. target/, node_modules/, *.tmp", &s.exclude_patterns)
+                .on_input(Message::SetExcludePatterns)
+                .padding([6, 10])
+                .size(12)
+                .width(Length::Fixed(300.0))
+                .style(theme::dark_input_style)
+                .into(),
+        ),
         Space::with_height(8),
-        text("Packboy v0.1.0  |  PHAE v1 (FastCDC + CM-Singularity + BLAKE3 + Reed-Solomon ECC)")
+        text("Packboy v0.1.0  |  PHAE v2 (FastCDC + CM-Singularity + Argon2id/AEAD + BLAKE3 + Reed-Solomon ECC)")
             .size(11)
             .color(theme::TEXT_MUTED),
     ]

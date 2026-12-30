@@ -1,30 +1,69 @@
 pub mod chunking;
 pub mod codecs;
 pub mod compat;
+pub mod crypto;
+pub mod diff;
 pub mod error;
+pub mod filter;
 pub mod format;
 pub mod integrity;
 pub mod precond;
 pub mod profile;
 pub mod progress;
+pub mod split;
 
 use crate::error::{PackboyError, Result};
-use crate::format::spec::{ArchiveIndex, CompressionSummary, FileEntry, IntegrityReport};
-use crate::profile::{ArchiveFormat, CompressOptions, Profile};
+use crate::filter::{rel_path_to_unix, InputFilter};
+use crate::format::spec::{
+    ArchiveIndex, ArchiveProbe, CompressionSummary, FileEntry, IntegrityReport, FLAG_DELTA_ARCHIVE,
+    FLAG_ENCRYPTED,
+};
+use crate::profile::{ArchiveFormat, CompressOptions, ExtractOptions, Profile};
 use crate::progress::{CancelToken, ProgressReporter};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-/// Unified archive inspection info across `.pboy`, `.tar.zst`, and `.zip`.
+/// Unified archive inspection info across `.pboy`, `.tar.zst`, `.tar.gz`, `.tar.xz`, and `.zip`.
 #[derive(Debug, Clone)]
 pub struct ArchiveOverview {
     pub format: ArchiveFormat,
     pub archive_bytes: u64,
+    pub encrypted: bool,
+    pub is_delta: bool,
+    pub delta_base_hint: Option<String>,
+    pub delta_base_reused_bytes: u64,
     pub entries: Vec<FileEntry>,
     pub pboy_index: Option<ArchiveIndex>,
 }
 
-/// Compresses one or more files/folders into `.pboy`, `.tar.zst`, or `.zip`.
+/// Fast unauthenticated probe of an archive's format, encryption state, delta flag, and ECC flags.
+pub fn peek_archive(archive_path: &Path) -> Result<ArchiveProbe> {
+    let format = ArchiveFormat::from_path(archive_path).ok_or_else(|| {
+        PackboyError::InvalidArchive(format!(
+            "unsupported extension for '{}'",
+            archive_path.display()
+        ))
+    })?;
+    let resolved = split::ResolvedArchive::open(archive_path)?;
+    match format {
+        ArchiveFormat::Pboy => format::reader::peek_pboy(resolved.path()),
+        ArchiveFormat::TarZst
+        | ArchiveFormat::TarGz
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::Zip => Ok(ArchiveProbe {
+            format,
+            version: 0,
+            encrypted: false,
+            ecc_enabled: false,
+            footer_ecc_enabled: false,
+            is_delta: false,
+            profile: None,
+            ecc_percent: 0,
+        }),
+    }
+}
+
+/// Compresses one or more files/folders into `.pboy`, `.tar.zst`, `.tar.gz`, `.tar.xz`, or `.zip`.
 pub fn compress(
     inputs: &[PathBuf],
     output_path: &Path,
@@ -37,50 +76,124 @@ pub fn compress(
             "at least one input file or folder is required".into(),
         ));
     }
-    match options.format {
+    if options.password.is_some() && options.format != ArchiveFormat::Pboy {
+        return Err(PackboyError::Crypto(
+            "authenticated encryption is only supported for native .pboy archives".into(),
+        ));
+    }
+    if options.base_archive.is_some() && options.format != ArchiveFormat::Pboy {
+        return Err(PackboyError::Other(
+            "incremental delta backups (--base) are only supported for native .pboy archives"
+                .into(),
+        ));
+    }
+    let mut summary = match options.format {
         ArchiveFormat::Pboy => {
-            format::writer::write_pboy(inputs, output_path, options, reporter, cancel)
+            format::writer::write_pboy(inputs, output_path, options, reporter, cancel)?
         }
         ArchiveFormat::TarZst => {
-            compat::tarzst_compat::compress_tar_zst(inputs, output_path, options, reporter, cancel)
+            compat::tarzst_compat::compress_tar_zst(inputs, output_path, options, reporter, cancel)?
+        }
+        ArchiveFormat::TarGz => {
+            compat::targz_compat::compress_tar_gz(inputs, output_path, options, reporter, cancel)?
+        }
+        ArchiveFormat::TarXz => {
+            compat::tarxz_compat::compress_tar_xz(inputs, output_path, options, reporter, cancel)?
         }
         ArchiveFormat::Zip => {
-            compat::zip_compat::compress_zip(inputs, output_path, options, reporter, cancel)
+            compat::zip_compat::compress_zip(inputs, output_path, options, reporter, cancel)?
+        }
+    };
+
+    if let Some(vol_bytes) = options.split_volume_bytes {
+        let volumes = split::split_archive_file(output_path, vol_bytes)?;
+        if volumes.len() > 1 {
+            summary.output_path = volumes[0].clone();
+            summary.volume_paths = volumes;
         }
     }
+
+    Ok(summary)
 }
 
 /// Inspects an archive's contents (instant via seekable footer for `.pboy`).
 pub fn inspect(archive_path: &Path) -> Result<ArchiveOverview> {
+    inspect_with_password(archive_path, None)
+}
+
+/// Inspects an archive's contents, decrypting `.pboy` metadata with `password` when encrypted.
+/// Transparently handles `.part001` multi-volume archives.
+pub fn inspect_with_password(
+    archive_path: &Path,
+    password: Option<&str>,
+) -> Result<ArchiveOverview> {
     let format = ArchiveFormat::from_path(archive_path).ok_or_else(|| {
         PackboyError::InvalidArchive(format!(
             "unsupported extension for '{}'",
             archive_path.display()
         ))
     })?;
-    let archive_bytes = std::fs::metadata(archive_path)?.len();
+    let resolved = split::ResolvedArchive::open(archive_path)?;
+    let archive_bytes = resolved.total_bytes;
 
     match format {
         ArchiveFormat::Pboy => {
-            let (_hdr, idx) = format::reader::read_index(archive_path)?;
-            let entries = idx.entries.clone();
+            let loaded = format::reader::load_archive_internal(resolved.path(), password)?;
+            let is_delta = (loaded.header.flags & FLAG_DELTA_ARCHIVE) != 0;
+            let (delta_base_hint, delta_base_reused_bytes) = match &loaded.delta_footer {
+                Some(d) => (Some(d.base_hint_name.clone()), d.base_reused_bytes),
+                None => (None, 0),
+            };
+            let entries = loaded.index.entries.clone();
             Ok(ArchiveOverview {
                 format,
                 archive_bytes,
+                encrypted: (loaded.header.flags & FLAG_ENCRYPTED) != 0,
+                is_delta,
+                delta_base_hint,
+                delta_base_reused_bytes,
                 entries,
-                pboy_index: Some(idx),
+                pboy_index: Some(loaded.index),
             })
         }
         ArchiveFormat::TarZst => Ok(ArchiveOverview {
             format,
             archive_bytes,
-            entries: compat::tarzst_compat::list_tar_zst(archive_path)?,
+            encrypted: false,
+            is_delta: false,
+            delta_base_hint: None,
+            delta_base_reused_bytes: 0,
+            entries: compat::tarzst_compat::list_tar_zst(resolved.path())?,
+            pboy_index: None,
+        }),
+        ArchiveFormat::TarGz => Ok(ArchiveOverview {
+            format,
+            archive_bytes,
+            encrypted: false,
+            is_delta: false,
+            delta_base_hint: None,
+            delta_base_reused_bytes: 0,
+            entries: compat::targz_compat::list_tar_gz(resolved.path())?,
+            pboy_index: None,
+        }),
+        ArchiveFormat::TarXz => Ok(ArchiveOverview {
+            format,
+            archive_bytes,
+            encrypted: false,
+            is_delta: false,
+            delta_base_hint: None,
+            delta_base_reused_bytes: 0,
+            entries: compat::tarxz_compat::list_tar_xz(resolved.path())?,
             pboy_index: None,
         }),
         ArchiveFormat::Zip => Ok(ArchiveOverview {
             format,
             archive_bytes,
-            entries: compat::zip_compat::list_zip(archive_path)?,
+            encrypted: false,
+            is_delta: false,
+            delta_base_hint: None,
+            delta_base_reused_bytes: 0,
+            entries: compat::zip_compat::list_zip(resolved.path())?,
             pboy_index: None,
         }),
     }
@@ -94,27 +207,79 @@ pub fn extract(
     reporter: &ProgressReporter,
     cancel: &CancelToken,
 ) -> Result<usize> {
+    extract_with_password(archive_path, dest_dir, only_filter, None, reporter, cancel)
+}
+
+/// Extracts files from an archive (decrypting `.pboy` with `password` when encrypted).
+pub fn extract_with_password(
+    archive_path: &Path,
+    dest_dir: &Path,
+    only_filter: Option<&str>,
+    password: Option<&str>,
+    reporter: &ProgressReporter,
+    cancel: &CancelToken,
+) -> Result<usize> {
+    let opts = ExtractOptions {
+        only_filter: only_filter.map(str::to_string),
+        password: password.map(str::to_string),
+        ..Default::default()
+    };
+    extract_with_options(archive_path, dest_dir, &opts, reporter, cancel)
+}
+
+/// Extracts files from an archive with full `ExtractOptions` (filter, selected_paths, password,
+/// overwrite policy, incremental `--base`, and transparent `.part001` multi-volume reassembly).
+pub fn extract_with_options(
+    archive_path: &Path,
+    dest_dir: &Path,
+    options: &ExtractOptions,
+    reporter: &ProgressReporter,
+    cancel: &CancelToken,
+) -> Result<usize> {
     let format = ArchiveFormat::from_path(archive_path).ok_or_else(|| {
         PackboyError::InvalidArchive(format!(
             "unsupported extension for '{}'",
             archive_path.display()
         ))
     })?;
+    let resolved = split::ResolvedArchive::open(archive_path)?;
 
     match format {
-        ArchiveFormat::Pboy => {
-            format::reader::extract_pboy(archive_path, dest_dir, only_filter, reporter, cancel)
-        }
-        ArchiveFormat::TarZst => compat::tarzst_compat::extract_tar_zst(
-            archive_path,
+        ArchiveFormat::Pboy => format::reader::extract_pboy_with_options(
+            resolved.path(),
             dest_dir,
-            only_filter,
+            options,
             reporter,
             cancel,
         ),
-        ArchiveFormat::Zip => {
-            compat::zip_compat::extract_zip(archive_path, dest_dir, only_filter, reporter, cancel)
-        }
+        ArchiveFormat::TarZst => compat::tarzst_compat::extract_tar_zst(
+            resolved.path(),
+            dest_dir,
+            options,
+            reporter,
+            cancel,
+        ),
+        ArchiveFormat::TarGz => compat::targz_compat::extract_tar_gz(
+            resolved.path(),
+            dest_dir,
+            options,
+            reporter,
+            cancel,
+        ),
+        ArchiveFormat::TarXz => compat::tarxz_compat::extract_tar_xz(
+            resolved.path(),
+            dest_dir,
+            options,
+            reporter,
+            cancel,
+        ),
+        ArchiveFormat::Zip => compat::zip_compat::extract_zip(
+            resolved.path(),
+            dest_dir,
+            options,
+            reporter,
+            cancel,
+        ),
     }
 }
 
@@ -124,7 +289,18 @@ pub fn verify(
     reporter: &ProgressReporter,
     cancel: &CancelToken,
 ) -> Result<IntegrityReport> {
-    format::reader::verify_pboy(archive_path, reporter, cancel)
+    verify_with_password(archive_path, None, reporter, cancel)
+}
+
+/// Verifies cryptographic integrity of a `.pboy` archive (decrypting with `password` if encrypted).
+pub fn verify_with_password(
+    archive_path: &Path,
+    password: Option<&str>,
+    reporter: &ProgressReporter,
+    cancel: &CancelToken,
+) -> Result<IntegrityReport> {
+    let resolved = split::ResolvedArchive::open(archive_path)?;
+    format::reader::verify_pboy_with_password(resolved.path(), password, reporter, cancel)
 }
 
 /// Repairs a damaged `.pboy` archive in-place using Reed-Solomon ECC parity shards.
@@ -133,7 +309,17 @@ pub fn repair(
     reporter: &ProgressReporter,
     cancel: &CancelToken,
 ) -> Result<IntegrityReport> {
-    format::reader::repair_pboy(archive_path, reporter, cancel)
+    repair_with_password(archive_path, None, reporter, cancel)
+}
+
+/// Repairs a damaged `.pboy` archive in-place (decrypting index with `password` if encrypted).
+pub fn repair_with_password(
+    archive_path: &Path,
+    password: Option<&str>,
+    reporter: &ProgressReporter,
+    cancel: &CancelToken,
+) -> Result<IntegrityReport> {
+    format::reader::repair_pboy_with_password(archive_path, password, reporter, cancel)
 }
 
 /// Single row of a benchmark comparison.
@@ -221,11 +407,30 @@ pub fn estimate_compressed_size(
                 files.push((input.clone(), m.len()));
             }
         } else if input.is_dir() {
-            for entry in WalkDir::new(input).into_iter().flatten() {
+            let mut filter =
+                InputFilter::new(&options.exclude_patterns, options.respect_gitignore);
+            filter.load_gitignore_in(input, "");
+            let mut walker = WalkDir::new(input).into_iter();
+            while let Some(entry_res) = walker.next() {
                 if files.len() >= MAX_FILES_WALK {
                     break;
                 }
-                if entry.file_type().is_file() {
+                let Ok(entry) = entry_res else {
+                    continue;
+                };
+                let path = entry.path();
+                let rel = path.strip_prefix(input).unwrap_or(path);
+                let rel_unix = rel_path_to_unix(rel);
+                let is_dir = entry.file_type().is_dir();
+                if !rel_unix.is_empty() && filter.is_excluded(&rel_unix, is_dir) {
+                    if is_dir {
+                        walker.skip_current_dir();
+                    }
+                    continue;
+                }
+                if is_dir {
+                    filter.load_gitignore_in(path, &rel_unix);
+                } else if entry.file_type().is_file() {
                     let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     total_bytes += sz;
                     files.push((entry.into_path(), sz));
@@ -337,6 +542,29 @@ pub fn estimate_compressed_size(
             };
             codecs::zstd_codec::compress(&sample_raw, lvl)?.len()
         }
+        ArchiveFormat::TarGz => {
+            use flate2::write::GzEncoder;
+            use flate2::Compression;
+            use std::io::Write;
+            let lvl = match options.profile {
+                Profile::Fast => 3,
+                Profile::Balanced => 6,
+                Profile::High => 8,
+                Profile::Ultra => 9,
+            };
+            let mut enc = GzEncoder::new(Vec::new(), Compression::new(lvl));
+            let _ = enc.write_all(&sample_raw);
+            enc.finish().map(|v| v.len()).unwrap_or(sample_raw.len())
+        }
+        ArchiveFormat::TarXz => {
+            let preset = match options.profile {
+                Profile::Fast => 2,
+                Profile::Balanced => 5,
+                Profile::High => 6,
+                Profile::Ultra => 7,
+            };
+            codecs::lzma_codec::compress(&sample_raw, preset)?.len()
+        }
         ArchiveFormat::Zip => {
             if options.profile == Profile::Ultra {
                 codecs::zstd_codec::compress(&sample_raw, 15)?.len()
@@ -366,12 +594,16 @@ pub fn estimate_compressed_size(
 
     let mut est = (total_bytes as f64 * dedup_factor * codec_factor).round() as u64;
 
-    // Add realistic container header/footer + ECC parity overhead.
-    let metadata_overhead = (files.len() as u64 * 96).max(512);
+    // Add realistic container header/footer + ECC parity + AEAD overhead.
+    let mut metadata_overhead = (files.len() as u64 * 96).max(512);
+    if options.format == ArchiveFormat::Pboy && options.password.is_some() {
+        metadata_overhead += 128; // CryptoHeader + AEAD footer/superblock tags
+    }
     if options.format == ArchiveFormat::Pboy && options.ecc_percent > 0 {
         let parity_shards = ((16 * options.ecc_percent as usize).div_ceil(100)).clamp(1, 8);
         let ecc_mult = 1.0 + (parity_shards as f64 / 16.0);
         est = (est as f64 * ecc_mult).round() as u64;
+        metadata_overhead += 2048; // Footer ECC parity + redundant metadata & 3x trailer
     }
     est = est.saturating_add(metadata_overhead);
 

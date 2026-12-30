@@ -15,6 +15,9 @@ pub struct AppSettings {
     pub ecc_percent: u8,
     pub enable_dedup: bool,
     pub verify_after_write: bool,
+    pub respect_gitignore: bool,
+    /// Comma-separated glob patterns excluded during folder compression (e.g. `target/, *.tmp`).
+    pub exclude_patterns: String,
 }
 
 impl Default for AppSettings {
@@ -27,11 +30,20 @@ impl Default for AppSettings {
             ecc_percent: 5,
             enable_dedup: true,
             verify_after_write: true,
+            respect_gitignore: false,
+            exclude_patterns: String::new(),
         }
     }
 }
 
 impl AppSettings {
+    pub fn parsed_excludes(&self) -> Vec<String> {
+        self.exclude_patterns
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
     fn config_path() -> Option<PathBuf> {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
@@ -65,6 +77,8 @@ impl AppSettings {
                 "default_format" => {
                     s.default_format = match v {
                         "tar.zst" => ArchiveFormat::TarZst,
+                        "tar.gz" => ArchiveFormat::TarGz,
+                        "tar.xz" => ArchiveFormat::TarXz,
                         "zip" => ArchiveFormat::Zip,
                         _ => ArchiveFormat::Pboy,
                     };
@@ -90,6 +104,12 @@ impl AppSettings {
                 "verify_after_write" => {
                     s.verify_after_write = v != "false";
                 }
+                "respect_gitignore" => {
+                    s.respect_gitignore = v == "true";
+                }
+                "exclude_patterns" => {
+                    s.exclude_patterns = v.to_string();
+                }
                 _ => {}
             }
         }
@@ -104,7 +124,7 @@ impl AppSettings {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "default_profile={}\ndefault_format={}\nthreads={}\nmax_memory_mb={}\necc_percent={}\nenable_dedup={}\nverify_after_write={}\n",
+            "default_profile={}\ndefault_format={}\nthreads={}\nmax_memory_mb={}\necc_percent={}\nenable_dedup={}\nverify_after_write={}\nrespect_gitignore={}\nexclude_patterns={}\n",
             self.default_profile.name(),
             self.default_format.extension(),
             self.threads,
@@ -112,6 +132,8 @@ impl AppSettings {
             self.ecc_percent,
             self.enable_dedup,
             self.verify_after_write,
+            self.respect_gitignore,
+            self.exclude_patterns.replace(['\r', '\n'], ""),
         );
         let _ = fs::write(path, body);
     }

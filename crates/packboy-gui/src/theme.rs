@@ -1,4 +1,4 @@
-use iced::widget::{button, container, progress_bar, rule, text_input, toggler};
+use iced::widget::{button, checkbox, container, progress_bar, rule, text_input, toggler};
 use iced::{Border, Color, Shadow, Theme};
 
 // Matte Graphene Dark + Deep Blood Red Palette (Zero Neon / Zero Glow)
@@ -383,5 +383,64 @@ pub fn matte_toggler_style(_theme: &Theme, status: toggler::Status) -> toggler::
             foreground_border_width: 0.0,
             foreground_border_color: Color::TRANSPARENT,
         },
+    }
+}
+
+/// Matte Graphene checkbox with optional partial-selection border cue for directories.
+pub fn matte_checkbox_style(
+    partial: bool,
+) -> impl Fn(&Theme, checkbox::Status) -> checkbox::Style {
+    move |_theme, status| {
+        let is_checked = matches!(
+            status,
+            checkbox::Status::Active { is_checked: true }
+                | checkbox::Status::Hovered { is_checked: true }
+                | checkbox::Status::Disabled { is_checked: true }
+        );
+        let is_hovered = matches!(status, checkbox::Status::Hovered { .. });
+
+        if is_checked {
+            checkbox::Style {
+                background: if is_hovered {
+                    ACCENT_BLOOD_HOVER
+                } else {
+                    ACCENT_BLOOD
+                }
+                .into(),
+                icon_color: TEXT_PRIMARY,
+                border: Border {
+                    color: ACCENT_BLOOD_HOVER,
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                text_color: Some(TEXT_PRIMARY),
+            }
+        } else if partial {
+            checkbox::Style {
+                background: if is_hovered { BG_HOVER } else { BG_ELEVATED }.into(),
+                icon_color: ACCENT_BLOOD_TEXT,
+                border: Border {
+                    color: ACCENT_BLOOD_TEXT,
+                    width: 1.5,
+                    radius: 4.0.into(),
+                },
+                text_color: Some(TEXT_PRIMARY),
+            }
+        } else {
+            checkbox::Style {
+                background: if is_hovered { BG_HOVER } else { BG_CANVAS }.into(),
+                icon_color: TEXT_PRIMARY,
+                border: Border {
+                    color: if is_hovered {
+                        BORDER_STRONG
+                    } else {
+                        BORDER_SUBTLE
+                    },
+                    width: 1.0,
+                    radius: 4.0.into(),
+                },
+                text_color: Some(TEXT_PRIMARY),
+            }
+        }
     }
 }

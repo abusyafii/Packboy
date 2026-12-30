@@ -9,5 +9,5 @@ Icon=packboy
 StartupWMClass=packboy
 Terminal=false
 Categories=Utility;Archiving;Compression;
-MimeType=application/x-packboy;application/zip;application/zstd;
+MimeType=application/x-packboy;application/zip;application/zstd;application/x-zstd-compressed-tar;application/gzip;application/x-compressed-tar;application/x-xz-compressed-tar;
 StartupNotify=false

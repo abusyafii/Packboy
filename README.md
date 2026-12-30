@@ -9,12 +9,13 @@
 </p>
 
 <p align="center">
-  A hyper-adaptive, 100% lossless file compressor for Linux (Native Desktop &amp; CLI) written in Rust.
+  A hyper-adaptive, 100% lossless, encrypted &amp; self-healing file archiver for Linux (Native Desktop &amp; CLI) written in Rust.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Rust-1.86%2B-orange?style=flat-square&logo=rust" alt="Rust 1.86+" />
   <img src="https://img.shields.io/badge/Platform-Linux%20(Wayland%20%2F%20X11)-24292F?style=flat-square&logo=linux" alt="Linux" />
+  <img src="https://img.shields.io/badge/Security-Argon2id%20%2B%20XChaCha20--Poly1305-2B4C7E?style=flat-square" alt="Argon2id + XChaCha20-Poly1305" />
   <img src="https://img.shields.io/badge/Integrity-BLAKE3%20%2B%20Reed--Solomon-8F1D1D?style=flat-square" alt="BLAKE3 + Reed-Solomon ECC" />
   <img src="https://img.shields.io/badge/License-GPLv3-374151?style=flat-square" alt="GPLv3 License" />
 </p>
@@ -23,20 +24,22 @@
 
 ## Why Packboy?
 
-Standard archivers (`zip`, `gzip`, `zstd`, `7z`) compress files as a single undifferentiated stream using one static algorithm and a limited sliding window. On real-world multi-gigabyte workloads — backups, databases, source trees, logs, binaries, and mixed folders — they leave substantial compression ratio and safety on the table.
+Standard archivers (`zip`, `gzip`, `zstd`, `7z`) compress files as a single undifferentiated stream using one static algorithm and a limited sliding window. On real-world multi-gigabyte workloads — backups, databases, source trees, logs, binaries, and mixed folders — they leave substantial compression ratio, speed, and data safety on the table.
 
-**Packboy** introduces the **Packboy Hyper-Adaptive Engine (PHAE)** inside its native `.pboy` format — while remaining fully compatible with standard `.tar.zst` and `.zip` archives:
+**Packboy** introduces the **Packboy Hyper-Adaptive Engine (PHAE v2)** inside its native `.pboy` format — while remaining fully compatible with `.tar.zst`, `.tar.gz`, `.tar.xz`, `.zip`, and multi-volume `.part001` split archives:
 
-- **Global Deduplication Across Multi-GB Files** — Streaming normalized **FastCDC** (Gear rolling hash) + **BLAKE3** chunking finds identical or shifted blocks anywhere across massive datasets, even gigabytes apart, while keeping RAM strictly bounded.
+- **Global Deduplication with Bounded RAM** — Streaming normalized **FastCDC** (Gear rolling hash) + **BLAKE3** chunking finds identical or shifted blocks anywhere across massive datasets, even gigabytes apart, while keeping both buffers and the dedup table strictly capped inside your memory budget.
 - **Reversible Semantic Pre-Conditioning** — Automatically analyzes each superblock and applies strictly bijective transforms before compression:
   - `ShuffleDelta` (`2/4/8`-byte transpose + delta) for numeric arrays, float tensors, raw media, and telemetry.
-  - `BCJ-x86` branch target normalization for Linux ELF binaries and `.so` libraries.
+  - `BCJ-x86` &amp; `BCJ-ARM64` branch target normalization for x86/x86-64 and AArch64 ELF/PE/Mach-O binaries and `.so` libraries.
   - `DeflatePrecomp` *(verified bit-exact)* to unpack embedded Zlib/DEFLATE streams inside PNG/ZIP/Office/JAR/PDF files for deeper solid compression.
 - **Pure-Rust `CM-Singularity` Context-Mixing Engine** — A built-in bitwise logistic neural context mixer (Order 0–4, Sparse, Word-Hash, and Long-Range LZ Match models with SSE calibration and 32-bit carryless range coding). In **Ultra** mode, Packboy races `LZMA2`, `Brotli-11`, `Zstd-19`, and `CM-Singularity` per superblock and picks the smallest bit-exact output (or raw `Store` passthrough for already-encrypted/random data).
-- **Zero-Corruption & Self-Healing Archives** — Every superblock and extracted file is verified with **BLAKE3** + archive-wide Merkle root, written atomically (`.part` → `fsync` → rename). Enable optional **Reed-Solomon ECC** (`5%–15%`) to **self-heal disk bit-rot in-place** with `packboy repair`.
-- **Instant Seekable Access** — List contents or extract a single file from a huge `.pboy` archive without decompressing the entire archive.
-- **Live Size & Time Estimator** — Predicts compressed size, space savings, and estimated duration in milliseconds before you even start compressing.
-- **Matte Graphene Dark Desktop App** — Minimal, distraction-free native Linux GUI (`iced`) with Drag & Drop, single-row controls, live telemetry, and persistent settings.
+- **Authenticated Encryption (`Argon2id` + `XChaCha20-Poly1305`)** — Protect `.pboy` archives with password-derived 256-bit keys (`Argon2id`, 64 MiB) and domain-separated AEAD encryption across **both** superblock payloads and the seekable `ArchiveIndex` footer — hiding filenames, folder trees, sizes, and hashes completely while binding headers as AAD.
+- **True Self-Healing Archives (Blocks + Header + Footer + Trailer)** — Every superblock and extracted file is verified with **BLAKE3** + archive-wide Merkle root, written atomically (`.part` → `fsync` → rename). Enable **Reed-Solomon ECC** (`5%–25%`) to self-heal disk bit-rot in-place with `packboy repair` — including redundant backups for **offset-0 headers, `CryptoHeader`, index footer ECC parity, and 3× TMR EOF trailers**.
+- **Parallel Seekable Extraction &amp; Hardening** — List contents instantly or extract selected files/folders from huge `.pboy` archives using multi-threaded lookahead superblock decoding, restoring exact Unix permissions &amp; `mtime`, configurable conflict policies (`overwrite`, `skip`, `rename`), and strict Zip-Slip &amp; symlink-escape protection.
+- **Incremental Delta Backups &amp; Archive Diff** — Compare archives against live folders or other archives (`packboy diff`) and create tiny incremental `.pboy` snapshots (`--base`) that reuse unchanged files and unchanged sub-file FastCDC chunks from a Merkle-verified base archive.
+- **Multi-Volume Splitting &amp; Universal Formats** — Split any archive with `--split` (e.g. `500M`, `2G`), inspect/extract `.part001` series transparently without manual joining, or reassemble with `packboy join`. Full support for `.pboy`, `.tar.zst`, `.tar.gz`, `.tar.xz`, and `.zip`, plus `--exclude` globs and `--gitignore`.
+- **Matte Graphene Dark Desktop App** — Minimal, distraction-free native Linux GUI (`iced`) with OS **Open With Packboy** (`%F`) &amp; `*.pboy` MIME registration, Smart Drop, interactive **Archive Explorer Tree** with tri-state checkboxes, password unlock screen, live size/time estimator, and persistent settings.
 
 ---
 
@@ -53,7 +56,7 @@ Measured with `packboy bench ./crates` on Packboy's own Rust source tree (`251 K
 | Packboy `.pboy` (Fast) | 59.55 KB | 76.3% | 4.21× | `Zstd-3` |
 | Standard `.zip` (Deflate) | 75.95 KB | 69.7% | 3.30× | `ZIP-Deflated` |
 
-> On datasets containing repeated or shifted multi-GB blocks (VM images, database backups, versioned folders), **FastCDC global deduplication** compounds these gains even further.
+> On datasets containing repeated or shifted multi-GB blocks (VM images, database backups, versioned folders), **FastCDC global deduplication** and **`--base` incremental delta snapshots** compound these gains even further.
 
 ---
 
@@ -61,9 +64,9 @@ Measured with `packboy bench ./crates` on Packboy's own Rust source tree (`251 K
 
 | Profile | Strategy | Best For |
 | :--- | :--- | :--- |
-| **Fast** | Streaming `Zstd-3` (LDM) + FastCDC dedup + entropy bypass | Rapid multi-GB transfers & daily backups |
-| **Balanced** | Adaptive `Zstd-15` / `Brotli-6` + BCJ & ShuffleDelta + dedup | Best everyday speed-to-ratio default |
-| **High** | Solid `LZMA2` / `Brotli-11` + full pre-conditioning (incl. DeflatePrecomp) | Long-term storage & distribution |
+| **Fast** | Streaming `Zstd-3` (LDM) + FastCDC dedup + entropy bypass | Rapid multi-GB transfers &amp; daily backups |
+| **Balanced** | Adaptive `Zstd-15` / `Brotli-6` + `BCJ-x86`/`BCJ-ARM64` &amp; `ShuffleDelta` + dedup | Best everyday speed-to-ratio default |
+| **High** | Solid `LZMA2` / `Brotli-11` + full pre-conditioning (incl. `DeflatePrecomp`) | Long-term storage &amp; distribution |
 | **Ultra** | Parallel multi-engine race (`LZMA2` vs `Brotli-11` vs `Zstd-19` vs **`CM-Singularity`**) | Maximum possible lossless density |
 
 ---
@@ -72,11 +75,11 @@ Measured with `packboy bench ./crates` on Packboy's own Rust source tree (`251 K
 
 ### Prerequisites
 - Linux (Wayland or X11)
-- Rust `1.86+` (`cargo` & `rustc`) and `gcc`
+- Rust `1.86+` (`cargo` &amp; `rustc`) and `gcc`
 
 > No GTK or WebKit `-dev` system headers are required — the desktop app compiles cleanly in pure Rust with native `xdg-desktop-portal` file dialogs.
 
-### Build & Install Locally
+### Build &amp; Install Locally
 
 ```bash
 git clone git@github.com:abusyafii/Packboy.git
@@ -88,7 +91,8 @@ cargo build --release --workspace
 This installs:
 - **CLI**: `~/.local/bin/packboy`
 - **Desktop App**: `~/.local/bin/packboy-gui`
-- **Desktop Launcher & Icons**: `~/.local/share/applications/packboy.desktop` and `~/.local/share/icons/hicolor/`
+- **MIME Type &amp; File Icons**: `~/.local/share/mime/packages/packboy.xml` (`application/x-packboy` → `*.pboy`) and `~/.local/share/icons/hicolor/{32..256,scalable}/{apps,mimetypes}/`
+- **Desktop Launcher**: `~/.local/share/applications/packboy.desktop` (with `Open With Packboy` `%F` support)
 
 ---
 
@@ -96,44 +100,58 @@ This installs:
 
 ### Desktop App
 
-Launch **Packboy** from your Linux application launcher, or run:
+Launch **Packboy** from your Linux application launcher, double-click any `.pboy` archive, or run:
 
 ```bash
-packboy-gui
+packboy-gui [files-or-archive...]
 ```
 
-- **Compress**: Drag & drop files or folders, preview live **Estimated Size & Time**, choose `Profile`, `Format`, `Integrity` (`ECC` / `BLAKE3`), and click **Compress**.
-- **Extract**: Drop any `.pboy`, `.tar.zst`, or `.zip` archive to inspect its file tree instantly and extract everything or only filtered paths.
-- **Verify**: Audit any `.pboy` archive's cryptographic BLAKE3 integrity or self-heal corrupted blocks using Reed-Solomon ECC.
-- **Settings** *(gear icon, top-right)*: Configure worker threads, streaming memory cap (`256 MB` – `2 GB`), ECC parity (`5%` / `10%` / `15%`), FastCDC dedup, and defaults (`~/.config/packboy/settings.conf`).
+- **Compress**: Drag &amp; drop files or folders, preview live **Estimated Size &amp; Time**, choose `Profile`, `Format` (`.pboy`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.zip`), `Security &amp; Integrity` (`Encrypt`, `ECC`, `BLAKE3`), click **Compress**, and jump straight to **Open Folder** or **Inspect Archive**.
+- **Extract**: Drop any `.pboy`, `.tar.zst`, `.tar.gz`, `.tar.xz`, `.zip`, or `.part001` archive (auto-routed via Smart Drop), unlock encrypted vaults, browse with the interactive **Archive Explorer Tree** + tri-state checkboxes, select **On Conflict** (`Overwrite` / `Skip` / `Rename`), and extract all or selected files.
+- **Verify**: Audit any `.pboy` archive's cryptographic BLAKE3 integrity (including encrypted archives and header/footer/trailer health) or self-heal damaged archives in-place using Reed-Solomon ECC.
+- **Settings** *(gear icon, top-right)*: Configure worker threads, streaming memory cap (`256 MB` – `2 GB`), ECC parity (`5%` / `10%` / `15%`), FastCDC dedup, `.gitignore` filtering, comma-separated exclude globs, and defaults (`~/.config/packboy/settings.conf`).
 
 ### Command-Line Interface (`packboy`)
 
 ```bash
-# Estimate compressed size & duration before compressing
-packboy estimate ./large_dataset --profile balanced
-packboy estimate ./large_dataset --profile ultra --ecc 5
+# Estimate compressed size & duration (supports --exclude and --gitignore)
+packboy estimate ./my_project --profile balanced --gitignore -x 'node_modules/'
 
-# Compress with default Balanced profile
-packboy compress ./my_project -o project.pboy
+# Compress with Balanced profile, respecting .gitignore and excluding temp files
+packboy compress ./my_project -o project.pboy --gitignore -x '*.tmp' -x 'dist/'
 
-# Maximum lossless density + 5% Reed-Solomon self-healing ECC + 512 MB RAM cap
-packboy compress ./database_backup -o backup.pboy --profile ultra --ecc 5 --max-mem-mb 512
+# Encrypted + 10% Reed-Solomon self-healing archive (prompts interactively for password)
+packboy compress ./database_backup -o vault.pboy --profile ultra --encrypt --ecc 10 --max-mem-mb 512
 
-# Standard universal formats
+# Standard universal formats (.tar.zst, .tar.gz, .tar.xz, .zip)
 packboy compress ./my_project -o project.tar.zst
+packboy compress ./my_project -o project.tar.gz
+packboy compress ./my_project -o project.tar.xz
 packboy compress ./my_project -o project.zip
 
-# Instant seekable archive inspection (supports --json)
-packboy list backup.pboy
+# Split huge archives into multi-volume parts and extract transparently (or join)
+packboy compress ./dataset -o dataset.pboy --split 2G
+packboy extract dataset.pboy.part001 -C ./restored
+packboy join dataset.pboy.part001 -o dataset.pboy
 
-# Full or selective single-file extraction (seekable on .pboy)
-packboy extract backup.pboy -C ./restored
-packboy extract backup.pboy -C ./restored --only "schema.sql"
+# Instant seekable archive inspection (supports --json & encrypted prompt / PACKBOY_PASSWORD)
+packboy list vault.pboy
 
-# Cryptographic BLAKE3 audit & in-place Reed-Solomon self-healing
-packboy verify backup.pboy
-packboy repair backup.pboy
+# Full or selective extraction with conflict policy (overwrite | skip | rename)
+packboy extract vault.pboy -C ./restored --on-conflict skip
+packboy extract vault.pboy -C ./restored --only "schema.sql"
+
+# Compare an archive against a folder on disk or another archive
+packboy diff day1.pboy ./database_backup --gitignore
+packboy diff day1.pboy day2.pboy --json
+
+# Incremental delta backup referencing a full base archive (reuses unchanged files & chunks)
+packboy compress ./database_backup -o day2.pboy --base day1.pboy
+packboy extract day2.pboy --base day1.pboy -C ./restored_day2
+
+# Cryptographic BLAKE3 audit & in-place Reed-Solomon self-healing (blocks + header/footer/trailer)
+packboy verify vault.pboy
+packboy repair vault.pboy
 
 # Benchmark all Packboy profiles vs .tar.zst and .zip on your own files
 packboy bench ./sample_folder
@@ -146,10 +164,12 @@ packboy bench ./sample_folder
 ```text
 Packboy/
 ├── crates/
-│   ├── packboy-core/        # PHAE engine, FastCDC, Pre-Conditioners, CM-Singularity, .pboy format, ECC, zip/tar.zst
-│   ├── packboy-cli/         # Command-line interface (`packboy`)
+│   ├── packboy-core/        # PHAE v2 engine, FastCDC, BCJ-x86/ARM64, ShuffleDelta, DeflatePrecomp,
+│   │                        # CM-Singularity, Argon2id/XChaCha20-Poly1305, .pboy v2 + delta + ECC,
+│   │                        # glob/.gitignore filter, split/join, diff, tar.zst/tar.gz/tar.xz/zip
+│   ├── packboy-cli/         # Command-line interface (`packboy`) with SIGINT graceful cleanup
 │   └── packboy-gui/         # Native Linux Graphene Dark desktop app (`packboy-gui`, iced)
-├── packaging/linux/         # Freedesktop .desktop entry, icons (SVG/PNG), and install.sh
+├── packaging/linux/         # Freedesktop .desktop entry, MIME XML, icons (SVG/PNG), and install.sh
 └── vendor/iced_winit/       # Local Wayland app_id boot-window patch (prevents GNOME dock ghost icons)
 ```
 
@@ -161,11 +181,13 @@ Packboy/
 cargo test --workspace
 ```
 
-The test suite verifies:
-- Bit-exact round-trips across all 4 profiles (`Fast`, `Balanced`, `High`, `Ultra`), pre-conditioners, and `CM-Singularity`.
-- Shift-invariant FastCDC global deduplication on incompressible payloads.
-- Intentional multi-hundred-byte archive corruption detection (`verify`) and full bit-exact Reed-Solomon in-place recovery (`repair`).
-- Seekable single-file extraction, `.tar.zst` & `.zip` compatibility, and compressed size/time estimation.
+The test suite (**36 unit &amp; integration tests**) verifies:
+- Bit-exact round-trips across all 4 profiles (`Fast`, `Balanced`, `High`, `Ultra`), `BCJ-x86`, `BCJ-ARM64`, `ShuffleDelta`, `DeflatePrecomp`, and `CM-Singularity`.
+- Authenticated encryption (`Argon2id` + `XChaCha20-Poly1305`): zero plaintext filename leakage, `PasswordRequired` / `DecryptionFailed`, AAD header tamper detection, and superblock ID swap rejection.
+- Full self-healing Reed-Solomon ECC: superblock ciphertext recovery, `footer_payload` recovery, and simultaneous catastrophic destruction of offset-0 `PboyHeader`+`CryptoHeader` and EOF trailer.
+- Shift-invariant FastCDC deduplication, `BoundedDedupMap` memory eviction cap, parallel multi-superblock extraction, and `selected_paths` multi-selection.
+- Glob `--exclude` &amp; `.gitignore` (with `!negation`), `mtime` restoration, `Overwrite` / `Skip` / `Rename` conflict policies, and symlink-escape rejection.
+- `.tar.zst`, `.tar.gz`, `.tar.xz`, `.zip` compatibility, multi-volume `--split` / `join` / transparent `.part001`, `diff`, and Merkle-verified `--base` incremental delta backups.
 
 ---
 

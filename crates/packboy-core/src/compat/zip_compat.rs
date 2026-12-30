@@ -1,7 +1,9 @@
 use crate::error::{PackboyError, Result};
+use crate::filter::{rel_path_to_unix, InputFilter};
+use crate::format::reader::resolve_output_path;
 use crate::format::spec::{CompressionSummary, EntryKind, FileEntry};
 use crate::format::writer::sanitize_rel_path;
-use crate::profile::{CompressOptions, Profile};
+use crate::profile::{CompressOptions, ExtractOptions, Profile};
 use crate::progress::{CancelToken, ProgressReporter, ProgressSnapshot, Stage};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -89,7 +91,11 @@ pub fn compress_zip(
                     elapsed_ms: 0,
                 });
             } else if input.is_dir() {
-                for entry_res in WalkDir::new(input) {
+                let mut filter =
+                    InputFilter::new(&options.exclude_patterns, options.respect_gitignore);
+                filter.load_gitignore_in(input, "");
+                let mut walker = WalkDir::new(input).into_iter();
+                while let Some(entry_res) = walker.next() {
                     if cancel.is_cancelled() {
                         return Err(PackboyError::Cancelled);
                     }
@@ -101,13 +107,24 @@ pub fn compress_zip(
                     })?;
                     let path = entry.path();
                     let rel_tail = path.strip_prefix(input).unwrap_or(path);
+                    let rel_unix = rel_path_to_unix(rel_tail);
+                    let is_dir = path.is_dir();
+                    if !rel_unix.is_empty() && filter.is_excluded(&rel_unix, is_dir) {
+                        if is_dir {
+                            walker.skip_current_dir();
+                        }
+                        continue;
+                    }
+                    if is_dir {
+                        filter.load_gitignore_in(path, &rel_unix);
+                    }
                     let combined = if rel_tail.as_os_str().is_empty() {
                         PathBuf::from(root_name)
                     } else {
                         Path::new(root_name).join(rel_tail)
                     };
                     let rel = sanitize_rel_path(&combined)?;
-                    if path.is_dir() {
+                    if is_dir {
                         zip_writer.add_directory(format!("{rel}/"), file_opts)?;
                     } else if path.is_file() {
                         zip_writer.start_file(&rel, file_opts)?;
@@ -176,8 +193,11 @@ pub fn compress_zip(
         superblock_count: file_count,
         elapsed_ms: started.elapsed().as_millis() as u64,
         verified: false,
+        encrypted: false,
         codec_usage,
         transform_usage: BTreeMap::new(),
+        volume_paths: Vec::new(),
+        base_reused_bytes: 0,
     })
 }
 
@@ -210,7 +230,7 @@ pub fn list_zip(archive_path: &Path) -> Result<Vec<FileEntry>> {
 pub fn extract_zip(
     archive_path: &Path,
     dest_dir: &Path,
-    only_filter: Option<&str>,
+    options: &ExtractOptions,
     reporter: &ProgressReporter,
     cancel: &CancelToken,
 ) -> Result<usize> {
@@ -229,15 +249,16 @@ pub fn extract_zip(
             continue;
         };
         let safe_rel = sanitize_rel_path(&enclosed)?;
-        if let Some(f) = only_filter {
-            if !(safe_rel == f || safe_rel.starts_with(&format!("{f}/")) || safe_rel.contains(f)) {
-                continue;
-            }
+        if !options.matches_entry_path(&safe_rel) {
+            continue;
         }
-        let out_path = dest_dir.join(&safe_rel);
+        let raw_out_path = dest_dir.join(&safe_rel);
         if item.is_dir() {
-            fs::create_dir_all(&out_path)?;
+            fs::create_dir_all(&raw_out_path)?;
         } else {
+            let Some(out_path) = resolve_output_path(&raw_out_path, options.overwrite) else {
+                continue;
+            };
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)?;
             }

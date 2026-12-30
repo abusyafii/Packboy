@@ -1,7 +1,8 @@
 use crate::app::{Message, PackboyApp};
 use crate::{logo, theme};
 use iced::widget::{
-    button, column, container, horizontal_rule, progress_bar, row, scrollable, text, toggler, Space,
+    button, column, container, horizontal_rule, progress_bar, row, scrollable, text, text_input,
+    toggler, Space,
 };
 use iced::{Alignment, Element, Length, Padding};
 use packboy_core::profile::{ArchiveFormat, Profile};
@@ -167,8 +168,8 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
     let mut format_row = row![].spacing(2);
     for f in ArchiveFormat::ALL {
         format_row = format_row.push(
-            button(text(format!(".{}", f.extension())).size(12))
-                .padding([6, 10])
+            button(text(format!(".{}", f.extension())).size(11))
+                .padding([6, 8])
                 .style(theme::segment_button(app.format == f))
                 .on_press(Message::SelectFormat(f)),
         );
@@ -226,6 +227,13 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
     if app.format == ArchiveFormat::Pboy {
         let integrity_controls = container(
             row![
+                toggler(app.encrypt_enabled)
+                    .label("Encrypt")
+                    .on_toggle(Message::ToggleEncrypt)
+                    .size(15)
+                    .text_size(12)
+                    .style(theme::matte_toggler_style),
+                Space::with_width(10),
                 toggler(app.ecc_enabled)
                     .label(format!("ECC {}%", app.settings.ecc_percent))
                     .on_toggle(Message::ToggleEcc)
@@ -248,7 +256,7 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
         .style(theme::segmented_track_style);
 
         let integrity_group = column![
-            text("INTEGRITY").size(10).color(theme::TEXT_MUTED),
+            text("SECURITY & INTEGRITY").size(10).color(theme::TEXT_MUTED),
             integrity_controls,
         ]
         .spacing(6);
@@ -270,7 +278,7 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
     .width(Length::Fixed(180.0))
     .style(theme::primary_button);
 
-    if !app.staged_items.is_empty() {
+    if app.can_start_compress() {
         cta = cta.on_press(Message::StartCompress);
     }
 
@@ -293,7 +301,15 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
                 .padding([14, 20])
                 .width(Length::Fill)
                 .style(theme::workspace_style),
-        )
+        );
+
+    if app.encrypt_enabled && app.format == ArchiveFormat::Pboy {
+        bottom = bottom
+            .push(horizontal_rule(1).style(theme::divider_style))
+            .push(view_password_strip(app));
+    }
+
+    bottom = bottom
         .push(horizontal_rule(1).style(theme::divider_style))
         .push(action_footer);
 
@@ -355,6 +371,63 @@ fn view_estimate_strip<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
     }
 
     Space::with_height(0).into()
+}
+
+fn view_password_strip<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
+    let status_el: Element<'a, Message> = if app.compress_password.is_empty() {
+        text("Enter password (Argon2id + XChaCha20-Poly1305)")
+            .size(11)
+            .color(theme::TEXT_MUTED)
+            .into()
+    } else if app.compress_password != app.compress_password_confirm {
+        text("Passwords do not match")
+            .size(11)
+            .color(theme::ACCENT_BLOOD_TEXT)
+            .into()
+    } else {
+        text("Ready (filenames & metadata encrypted)")
+            .size(11)
+            .color(theme::ACCENT_OK)
+            .into()
+    };
+
+    let show_label = if app.show_compress_password {
+        "Hide"
+    } else {
+        "Show"
+    };
+
+    container(
+        row![
+            text("PASSWORD").size(10).color(theme::TEXT_MUTED),
+            text_input("Password...", &app.compress_password)
+                .on_input(Message::CompressPasswordChanged)
+                .secure(!app.show_compress_password)
+                .padding([5, 10])
+                .size(12)
+                .width(Length::Fixed(200.0))
+                .style(theme::dark_input_style),
+            text_input("Confirm password...", &app.compress_password_confirm)
+                .on_input(Message::CompressPasswordConfirmChanged)
+                .secure(!app.show_compress_password)
+                .padding([5, 10])
+                .size(12)
+                .width(Length::Fixed(200.0))
+                .style(theme::dark_input_style),
+            button(text(show_label).size(11))
+                .padding([5, 10])
+                .style(theme::secondary_button)
+                .on_press(Message::ToggleShowCompressPassword),
+            Space::with_width(Length::Fill),
+            status_el,
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center),
+    )
+    .padding([10, 20])
+    .width(Length::Fill)
+    .style(theme::section_tint_style)
+    .into()
 }
 
 fn view_live_progress<'a>(snap: &'a packboy_core::progress::ProgressSnapshot) -> Element<'a, Message> {
@@ -515,11 +588,12 @@ fn view_completed<'a>(
                 ),
                 metric_tile("Engines", engines, theme::TEXT_PRIMARY),
                 metric_tile(
-                    "Integrity",
-                    if summary.verified {
-                        "BLAKE3 OK".to_string()
-                    } else {
-                        "Skipped".to_string()
+                    "Security / Integrity",
+                    match (summary.encrypted, summary.verified) {
+                        (true, true) => "Encrypted · BLAKE3 OK".to_string(),
+                        (true, false) => "Encrypted (AEAD)".to_string(),
+                        (false, true) => "BLAKE3 OK".to_string(),
+                        (false, false) => "Skipped".to_string(),
                     },
                     theme::ACCENT_OK
                 ),
@@ -536,6 +610,10 @@ fn view_completed<'a>(
     let footer = container(
         row![
             Space::with_width(Length::Fill),
+            button(text("Open Folder").size(13))
+                .padding([9, 18])
+                .style(theme::secondary_button)
+                .on_press(Message::OpenFolder(summary.output_path.clone())),
             button(text("Inspect Archive").size(13))
                 .padding([9, 18])
                 .style(theme::secondary_button)

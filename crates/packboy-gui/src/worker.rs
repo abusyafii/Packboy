@@ -1,5 +1,5 @@
 use packboy_core::format::spec::{CompressionSummary, IntegrityReport};
-use packboy_core::profile::CompressOptions;
+use packboy_core::profile::{CompressOptions, ExtractOptions};
 use packboy_core::progress::{CancelToken, ProgressReporter, ProgressSnapshot};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -65,7 +65,7 @@ pub fn spawn_compress(
 pub fn spawn_extract(
     archive: PathBuf,
     dest: PathBuf,
-    only_filter: Option<String>,
+    options: ExtractOptions,
 ) -> ActiveJob {
     let cancel = CancelToken::new();
     let cancel_bg = cancel.clone();
@@ -76,10 +76,10 @@ pub fn spawn_extract(
         let reporter = ProgressReporter::new(move |snap| {
             let _ = tx_prog.send(WorkerEvent::Progress(snap));
         });
-        match packboy_core::extract(
+        match packboy_core::extract_with_options(
             &archive,
             &dest,
-            only_filter.as_deref(),
+            &options,
             &reporter,
             &cancel_bg,
         ) {
@@ -98,7 +98,7 @@ pub fn spawn_extract(
     }
 }
 
-pub fn spawn_verify(archive: PathBuf) -> ActiveJob {
+pub fn spawn_verify(archive: PathBuf, password: Option<String>) -> ActiveJob {
     let cancel = CancelToken::new();
     let cancel_bg = cancel.clone();
     let (tx, rx) = mpsc::channel();
@@ -108,7 +108,12 @@ pub fn spawn_verify(archive: PathBuf) -> ActiveJob {
         let reporter = ProgressReporter::new(move |snap| {
             let _ = tx_prog.send(WorkerEvent::Progress(snap));
         });
-        match packboy_core::verify(&archive, &reporter, &cancel_bg) {
+        match packboy_core::verify_with_password(
+            &archive,
+            password.as_deref(),
+            &reporter,
+            &cancel_bg,
+        ) {
             Ok(report) => {
                 let _ = tx.send(WorkerEvent::VerifyDone(report));
             }
@@ -124,7 +129,7 @@ pub fn spawn_verify(archive: PathBuf) -> ActiveJob {
     }
 }
 
-pub fn spawn_repair(archive: PathBuf) -> ActiveJob {
+pub fn spawn_repair(archive: PathBuf, password: Option<String>) -> ActiveJob {
     let cancel = CancelToken::new();
     let cancel_bg = cancel.clone();
     let (tx, rx) = mpsc::channel();
@@ -134,7 +139,12 @@ pub fn spawn_repair(archive: PathBuf) -> ActiveJob {
         let reporter = ProgressReporter::new(move |snap| {
             let _ = tx_prog.send(WorkerEvent::Progress(snap));
         });
-        match packboy_core::repair(&archive, &reporter, &cancel_bg) {
+        match packboy_core::repair_with_password(
+            &archive,
+            password.as_deref(),
+            &reporter,
+            &cancel_bg,
+        ) {
             Ok(report) => {
                 let _ = tx.send(WorkerEvent::RepairDone(report));
             }

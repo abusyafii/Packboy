@@ -75,9 +75,21 @@ impl ProgressSnapshot {
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
 
+static GLOBAL_INTERRUPT: AtomicBool = AtomicBool::new(false);
+
 impl CancelToken {
     pub fn new() -> Self {
         Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Signals all active tokens to cancel (async-signal-safe for POSIX `SIGINT`/`SIGTERM`).
+    pub fn trigger_global_interrupt() {
+        GLOBAL_INTERRUPT.store(true, Ordering::SeqCst);
+    }
+
+    /// Resets the global interrupt flag (primarily for tests).
+    pub fn reset_global_interrupt() {
+        GLOBAL_INTERRUPT.store(false, Ordering::SeqCst);
     }
 
     pub fn cancel(&self) {
@@ -85,7 +97,7 @@ impl CancelToken {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+        self.0.load(Ordering::Relaxed) || GLOBAL_INTERRUPT.load(Ordering::Relaxed)
     }
 }
 

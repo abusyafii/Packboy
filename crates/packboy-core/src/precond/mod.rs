@@ -47,6 +47,7 @@ pub enum TransformKind {
     ShuffleDelta4 = 3,
     ShuffleDelta8 = 4,
     DeflatePrecomp = 5,
+    BcjArm64 = 6,
 }
 
 impl TransformKind {
@@ -58,6 +59,7 @@ impl TransformKind {
             3 => Some(Self::ShuffleDelta4),
             4 => Some(Self::ShuffleDelta8),
             5 => Some(Self::DeflatePrecomp),
+            6 => Some(Self::BcjArm64),
             _ => None,
         }
     }
@@ -70,6 +72,7 @@ impl TransformKind {
             TransformKind::ShuffleDelta4 => "ShuffleDelta-4",
             TransformKind::ShuffleDelta8 => "ShuffleDelta-8",
             TransformKind::DeflatePrecomp => "DeflatePrecomp",
+            TransformKind::BcjArm64 => "BCJ-ARM64",
         }
     }
 }
@@ -102,12 +105,20 @@ pub fn classify_path_hint(path: &Path) -> ContentClass {
     }
 }
 
+/// Detected executable instruction architecture for BCJ selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecArch {
+    X86,
+    Arm64,
+}
+
 /// Fast statistical analysis of a raw superblock.
 #[derive(Debug, Clone, Copy)]
 pub struct BlockAnalysis {
     pub class: ContentClass,
     pub entropy: f64,
     pub suggested_stride: Option<usize>,
+    pub exec_arch: Option<ExecArch>,
 }
 
 pub fn analyze_block(data: &[u8]) -> BlockAnalysis {
@@ -116,6 +127,7 @@ pub fn analyze_block(data: &[u8]) -> BlockAnalysis {
             class: ContentClass::Binary,
             entropy: 0.0,
             suggested_stride: None,
+            exec_arch: None,
         };
     }
 
@@ -135,6 +147,7 @@ pub fn analyze_block(data: &[u8]) -> BlockAnalysis {
             class: ContentClass::Text,
             entropy,
             suggested_stride: None,
+            exec_arch: None,
         };
     }
 
@@ -143,6 +156,16 @@ pub fn analyze_block(data: &[u8]) -> BlockAnalysis {
             class: ContentClass::Executable,
             entropy,
             suggested_stride: None,
+            exec_arch: Some(ExecArch::X86),
+        };
+    }
+
+    if bcj::looks_like_arm64_binary(sample) {
+        return BlockAnalysis {
+            class: ContentClass::Executable,
+            entropy,
+            suggested_stride: None,
+            exec_arch: Some(ExecArch::Arm64),
         };
     }
 
@@ -155,6 +178,7 @@ pub fn analyze_block(data: &[u8]) -> BlockAnalysis {
             class: ContentClass::DeflateContainer,
             entropy,
             suggested_stride: None,
+            exec_arch: None,
         };
     }
 
@@ -165,6 +189,7 @@ pub fn analyze_block(data: &[u8]) -> BlockAnalysis {
             class: ContentClass::StructuredNumeric,
             entropy,
             suggested_stride,
+            exec_arch: None,
         };
     }
 
@@ -173,6 +198,7 @@ pub fn analyze_block(data: &[u8]) -> BlockAnalysis {
             class: ContentClass::HighEntropy,
             entropy,
             suggested_stride: None,
+            exec_arch: None,
         };
     }
 
@@ -180,6 +206,7 @@ pub fn analyze_block(data: &[u8]) -> BlockAnalysis {
         class: ContentClass::Binary,
         entropy,
         suggested_stride: None,
+        exec_arch: None,
     }
 }
 
@@ -205,7 +232,10 @@ pub fn apply_preconditioning(
     }
 
     match analysis.class {
-        ContentClass::Executable => (TransformKind::BcjX86, bcj::forward_bcj_x86(data)),
+        ContentClass::Executable => match analysis.exec_arch {
+            Some(ExecArch::Arm64) => (TransformKind::BcjArm64, bcj::forward_bcj_arm64(data)),
+            _ => (TransformKind::BcjX86, bcj::forward_bcj_x86(data)),
+        },
         ContentClass::StructuredNumeric => match analysis.suggested_stride {
             Some(2) => (
                 TransformKind::ShuffleDelta2,
@@ -230,6 +260,7 @@ pub fn revert_preconditioning(kind: TransformKind, data: &[u8]) -> Result<Vec<u8
     match kind {
         TransformKind::None => Ok(data.to_vec()),
         TransformKind::BcjX86 => Ok(bcj::inverse_bcj_x86(data)),
+        TransformKind::BcjArm64 => Ok(bcj::inverse_bcj_arm64(data)),
         TransformKind::ShuffleDelta2 => Ok(shuffle::inverse_shuffle_delta(data, 2)),
         TransformKind::ShuffleDelta4 => Ok(shuffle::inverse_shuffle_delta(data, 4)),
         TransformKind::ShuffleDelta8 => Ok(shuffle::inverse_shuffle_delta(data, 8)),
