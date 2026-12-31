@@ -97,6 +97,23 @@ pub fn tag_style(_theme: &Theme) -> container::Style {
     }
 }
 
+pub fn tooltip_style(_theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(BG_CANVAS.into()),
+        text_color: Some(TEXT_PRIMARY),
+        border: Border {
+            color: BORDER_STRONG,
+            width: 1.0,
+            radius: 6.0.into(),
+        },
+        shadow: Shadow {
+            color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
+            offset: iced::Vector::new(0.0, 3.0),
+            blur_radius: 10.0,
+        },
+    }
+}
+
 pub fn divider_style(_theme: &Theme) -> rule::Style {
     rule::Style {
         color: BORDER_SUBTLE,

@@ -395,29 +395,58 @@ impl SizeEstimate {
     }
 }
 
-/// Estimates compressed output size in milliseconds even for multi-GB inputs by sampling
-/// head/mid/tail windows and probing the real selected compression profile and format.
+/// Estimates compressed output size and wall-clock duration accurately even for multi-GB inputs
+/// by stratified per-content-class sampling, real FastCDC dedup detection, real codec probing,
+/// window-scaling calibration, and accurate parallelism/overhead modeling.
 pub fn estimate_compressed_size(
     inputs: &[PathBuf],
     options: &CompressOptions,
 ) -> Result<SizeEstimate> {
-    use std::collections::HashSet;
+    use crate::chunking::fastcdc::{FastCdcConfig, StreamingFastCdc};
+    use crate::precond::{classify_path_hint, ContentClass, TransformKind};
+    use std::collections::{BTreeMap, HashSet};
     use std::fs::File;
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::{Cursor, Read, Seek, SeekFrom};
     use walkdir::WalkDir;
 
-    const MAX_FILES_WALK: usize = 5_000;
-    const MAX_SAMPLE_BUDGET: usize = 512 * 1024; // 512 KiB total probe budget => always instant!
-    const SLICE_LEN: usize = 32 * 1024; // 32 KiB per sample window
+    const MAX_FILES_TRACK: usize = 20_000;
 
-    let mut files: Vec<(PathBuf, u64)> = Vec::new();
+    struct TrackedFile {
+        path: PathBuf,
+        size: u64,
+        ext: String,
+    }
+
+    let mut buckets: BTreeMap<ContentClass, Vec<TrackedFile>> = BTreeMap::new();
+    let mut bucket_bytes_raw: BTreeMap<ContentClass, u64> = BTreeMap::new();
     let mut total_bytes = 0u64;
+    let mut tracked_bytes = 0u64;
+    let mut file_count = 0usize;
+
+    let mut push_file = |path: PathBuf, sz: u64| {
+        file_count += 1;
+        total_bytes += sz;
+        if file_count <= MAX_FILES_TRACK {
+            tracked_bytes += sz;
+            let cls = classify_path_hint(&path);
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            *bucket_bytes_raw.entry(cls).or_insert(0) += sz;
+            buckets.entry(cls).or_default().push(TrackedFile {
+                path,
+                size: sz,
+                ext,
+            });
+        }
+    };
 
     for input in inputs {
         if input.is_file() {
             if let Ok(m) = std::fs::metadata(input) {
-                total_bytes += m.len();
-                files.push((input.clone(), m.len()));
+                push_file(input.clone(), m.len());
             }
         } else if input.is_dir() {
             let mut filter =
@@ -425,9 +454,6 @@ pub fn estimate_compressed_size(
             filter.load_gitignore_in(input, "");
             let mut walker = WalkDir::new(input).into_iter();
             while let Some(entry_res) = walker.next() {
-                if files.len() >= MAX_FILES_WALK {
-                    break;
-                }
                 let Ok(entry) = entry_res else {
                     continue;
                 };
@@ -445,185 +471,341 @@ pub fn estimate_compressed_size(
                     filter.load_gitignore_in(path, &rel_unix);
                 } else if entry.file_type().is_file() {
                     let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                    total_bytes += sz;
-                    files.push((entry.into_path(), sz));
+                    push_file(entry.into_path(), sz);
                 }
             }
         }
     }
 
-    if total_bytes == 0 || files.is_empty() {
+    if total_bytes == 0 || file_count == 0 {
         return Ok(SizeEstimate {
             original_bytes: 0,
             estimated_bytes: 0,
             estimated_duration_ms: 0,
-            file_count: files.len(),
+            file_count,
             is_exact: true,
         });
     }
 
-    // Collect representative sample bytes (head / mid / tail for large files) + detect sample dedup.
-    let mut sample_raw = Vec::with_capacity(MAX_SAMPLE_BUDGET);
-    let mut seen_hashes: HashSet<[u8; 32]> = HashSet::new();
-    let mut sampled_total_bytes = 0u64;
-    let mut sampled_unique_bytes = 0u64;
-    let per_file_cap = (MAX_SAMPLE_BUDGET / files.len().max(1)).clamp(8 * 1024, 128 * 1024);
-
-    for (path, sz) in &files {
-        if sample_raw.len() >= MAX_SAMPLE_BUDGET {
-            break;
-        }
-        if *sz == 0 {
-            continue;
-        }
-        let Ok(mut f) = File::open(path) else {
-            continue;
-        };
-
-        let offsets: Vec<u64> = if *sz <= per_file_cap as u64 {
-            vec![0]
-        } else {
-            vec![0, sz / 2, sz.saturating_sub(SLICE_LEN as u64)]
-        };
-
-        for off in offsets {
-            if sample_raw.len() >= MAX_SAMPLE_BUDGET {
-                break;
-            }
-            let remaining = MAX_SAMPLE_BUDGET - sample_raw.len();
-            let to_read = remaining.min(per_file_cap).min(SLICE_LEN);
-            if f.seek(SeekFrom::Start(off)).is_err() {
-                continue;
-            }
-            let mut buf = vec![0u8; to_read];
-            let Ok(n) = f.read(&mut buf) else {
-                continue;
-            };
-            if n == 0 {
-                continue;
-            }
-            buf.truncate(n);
-            sampled_total_bytes += n as u64;
-
-            // Check 32 KiB block dedup in sample when .pboy dedup is enabled.
-            let h = *blake3::hash(&buf).as_bytes();
-            if options.format == ArchiveFormat::Pboy && options.enable_dedup && !seen_hashes.insert(h)
-            {
-                continue;
-            }
-            sampled_unique_bytes += n as u64;
-            sample_raw.extend_from_slice(&buf);
-        }
+    // Mirror writer.rs Smart Solid Grouping inside each content class.
+    for list in buckets.values_mut() {
+        list.sort_by(|a, b| a.ext.cmp(&b.ext).then_with(|| a.path.cmp(&b.path)));
     }
 
-    if sampled_total_bytes == 0 {
-        return Ok(SizeEstimate {
-            original_bytes: total_bytes,
-            estimated_bytes: total_bytes,
-            estimated_duration_ms: 0,
-            file_count: files.len(),
-            is_exact: false,
-        });
-    }
-
-    // Probe real compression on the unique sample and time it for accurate duration estimation.
-    let probe_profile = match options.profile {
-        // Ultra & Extreme take longer on large samples; probe High + density adjustment when >96 KiB
-        Profile::Ultra | Profile::Extreme if sample_raw.len() > 96 * 1024 => Profile::High,
-        other => other,
+    let untracked_scale = if tracked_bytes > 0 && total_bytes > tracked_bytes {
+        total_bytes as f64 / tracked_bytes as f64
+    } else {
+        1.0
     };
 
-    let probe_start = Instant::now();
-    let mut store_bypass = false;
-    let sample_compressed_len: usize = match options.format {
-        ArchiveFormat::Pboy => {
-            let sb = codecs::compress_superblock(&sample_raw, probe_profile)?;
-            store_bypass = sb.codec == codecs::CodecId::Store;
-            let mut len = sb.payload.len();
-            if options.profile == Profile::Ultra && probe_profile != Profile::Ultra && !store_bypass {
-                // CM-Singularity typically shaves ~3-5% beyond High on compressible data.
-                len = ((len as f64) * 0.96) as usize;
-            } else if options.profile == Profile::Extreme
-                && probe_profile != Profile::Extreme
-                && !store_bypass
-            {
-                // Extreme (16 MiB superblocks + Columnar/LZP + BWT-Range + Singularity-X) shaves further.
-                len = ((len as f64) * 0.89) as usize;
-            }
-            len
-        }
-        ArchiveFormat::TarZst => {
-            let lvl = match options.profile {
-                Profile::Fast => 3,
-                Profile::Balanced => 12,
-                Profile::High => 17,
-                Profile::Ultra => 19,
-                Profile::Extreme => 22,
-            };
-            codecs::zstd_codec::compress(&sample_raw, lvl)?.len()
-        }
-        ArchiveFormat::TarGz => {
-            use flate2::write::GzEncoder;
-            use flate2::Compression;
-            use std::io::Write;
-            let lvl = match options.profile {
-                Profile::Fast => 3,
-                Profile::Balanced => 6,
-                Profile::High => 8,
-                Profile::Ultra | Profile::Extreme => 9,
-            };
-            let mut enc = GzEncoder::new(Vec::new(), Compression::new(lvl));
-            let _ = enc.write_all(&sample_raw);
-            enc.finish().map(|v| v.len()).unwrap_or(sample_raw.len())
-        }
-        ArchiveFormat::TarXz => {
-            let preset = match options.profile {
-                Profile::Fast => 2,
-                Profile::Balanced => 5,
-                Profile::High => 6,
-                Profile::Ultra => 7,
-                Profile::Extreme => 9,
-            };
-            codecs::lzma_codec::compress(&sample_raw, preset)?.len()
-        }
-        ArchiveFormat::Zip => {
-            if matches!(options.profile, Profile::Ultra | Profile::Extreme) {
-                let lvl = if options.profile == Profile::Extreme {
-                    19
-                } else {
-                    15
-                };
-                codecs::zstd_codec::compress(&sample_raw, lvl)?.len()
+    // Choose sample budget so probes run fast (~50–450 ms) while capturing realistic context windows.
+    let total_sample_budget: usize = match (options.format, options.profile) {
+        (ArchiveFormat::Pboy, Profile::Ultra) => 160 * 1024,
+        (ArchiveFormat::Pboy, Profile::Extreme) => {
+            if total_bytes <= 4 * 1024 * 1024 {
+                160 * 1024
             } else {
-                use flate2::write::DeflateEncoder;
+                384 * 1024
+            }
+        }
+        (ArchiveFormat::TarXz, Profile::Ultra | Profile::Extreme) => 256 * 1024,
+        _ => 512 * 1024,
+    };
+
+    let cdc_cfg = if total_bytes < 16 * 1024 * 1024 {
+        FastCdcConfig::fine()
+    } else {
+        FastCdcConfig::default()
+    };
+    let use_cdc_dedup = options.format == ArchiveFormat::Pboy && options.enable_dedup;
+    let mut seen_cdc_chunks: HashSet<[u8; 32]> = HashSet::new();
+
+    let mut total_sampled_bytes = 0u64;
+    let mut total_unique_est_bytes = 0.0f64;
+    let mut total_comp_est_bytes = 0.0f64;
+    let mut total_probe_comp_secs = 0.0f64;
+    let mut total_sbs = 0.0f64;
+    let mut any_singularity_x = false;
+
+    let sb_target_bytes: usize = match options.format {
+        ArchiveFormat::Pboy => options.profile.superblock_size(),
+        ArchiveFormat::TarZst => 8 * 1024 * 1024,
+        ArchiveFormat::TarXz => 16 * 1024 * 1024,
+        ArchiveFormat::TarGz | ArchiveFormat::Zip => 32 * 1024,
+    };
+
+    for (cls, files_in_cls) in &buckets {
+        let raw_cls_bytes = *bucket_bytes_raw.get(cls).unwrap_or(&0);
+        if raw_cls_bytes == 0 || files_in_cls.is_empty() {
+            continue;
+        }
+        let cls_total_bytes = (raw_cls_bytes as f64) * untracked_scale;
+
+        // Allocate sample budget strictly proportional to this content class's share of total bytes.
+        let share = raw_cls_bytes as f64 / tracked_bytes.max(1) as f64;
+        let cls_budget = ((total_sample_budget as f64 * share).round() as usize)
+            .clamp(16 * 1024, total_sample_budget)
+            .min(raw_cls_bytes as usize);
+
+        // Stratified contiguous sampling across the files in this class.
+        let mut cls_sample_unique = Vec::with_capacity(cls_budget);
+        let mut cls_sampled_raw = 0u64;
+        let mut cls_sampled_unique = 0u64;
+
+        let slice_len: usize = match options.profile {
+            Profile::Extreme | Profile::High => 128 * 1024,
+            _ => 64 * 1024,
+        };
+        let non_empty_count = files_in_cls.iter().filter(|f| f.size > 0).count().max(1);
+        let per_file_cap = (cls_budget / non_empty_count).clamp(8 * 1024, slice_len);
+
+        // Spread sampling stride evenly if there are many files in this class.
+        let max_files_to_sample = (cls_budget / (8 * 1024)).max(1);
+        let stride = (files_in_cls.len() / max_files_to_sample).max(1);
+
+        let mut feed_slice = |buf: &[u8]| {
+            total_sampled_bytes += buf.len() as u64;
+            if use_cdc_dedup && buf.len() >= 4 * 1024 {
+                let mut chunker = StreamingFastCdc::new(Cursor::new(buf), cdc_cfg);
+                while let Ok(Some(chunk)) = chunker.next_chunk() {
+                    if seen_cdc_chunks.insert(chunk.hash) {
+                        cls_sampled_unique += chunk.data.len() as u64;
+                        cls_sample_unique.extend_from_slice(&chunk.data);
+                    }
+                }
+            } else {
+                cls_sampled_unique += buf.len() as u64;
+                cls_sample_unique.extend_from_slice(buf);
+            }
+        };
+
+        for tf in files_in_cls.iter().step_by(stride) {
+            if cls_sampled_raw as usize >= cls_budget {
+                break;
+            }
+            if tf.size == 0 {
+                continue;
+            }
+            let Ok(mut f) = File::open(&tf.path) else {
+                continue;
+            };
+
+            let remaining_cls = cls_budget.saturating_sub(cls_sampled_raw as usize);
+            if remaining_cls == 0 {
+                break;
+            }
+
+            if tf.size as usize <= per_file_cap.min(remaining_cls) {
+                let mut buf = vec![0u8; tf.size as usize];
+                if let Ok(n) = f.read(&mut buf) {
+                    if n > 0 {
+                        cls_sampled_raw += n as u64;
+                        feed_slice(&buf[..n]);
+                    }
+                }
+            } else {
+                // Sample up to 3 well-spaced contiguous windows (head, mid, tail) from large files.
+                let windows: &[u64] = if tf.size >= (slice_len as u64) * 3 && remaining_cls >= 48 * 1024 {
+                    &[0, tf.size / 2, tf.size.saturating_sub((slice_len / 2) as u64)]
+                } else {
+                    &[0]
+                };
+                let win_cap = (remaining_cls / windows.len()).clamp(4 * 1024, slice_len);
+                for &off in windows {
+                    let rem = cls_budget.saturating_sub(cls_sampled_raw as usize);
+                    if rem == 0 {
+                        break;
+                    }
+                    let to_read = rem.min(win_cap);
+                    if f.seek(SeekFrom::Start(off)).is_err() {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; to_read];
+                    if let Ok(n) = f.read(&mut buf) {
+                        if n > 0 {
+                            cls_sampled_raw += n as u64;
+                            feed_slice(&buf[..n]);
+                        }
+                    }
+                }
+            }
+        }
+
+        if cls_sampled_raw == 0 {
+            total_unique_est_bytes += cls_total_bytes;
+            total_comp_est_bytes += cls_total_bytes;
+            continue;
+        }
+
+        let cls_dedup_factor = (cls_sampled_unique as f64 / cls_sampled_raw as f64).clamp(0.01, 1.0);
+        let cls_unique_total = cls_total_bytes * cls_dedup_factor;
+        total_unique_est_bytes += cls_unique_total;
+
+        if cls_sample_unique.is_empty() {
+            continue;
+        }
+
+        // Probe the REAL selected engine on this class's unique sample!
+        let probe_start = Instant::now();
+        let mut store_bypass = false;
+        let mut used_columnar = false;
+        let mut used_singularity_x = false;
+
+        let sample_comp_len: usize = match options.format {
+            ArchiveFormat::Pboy => {
+                let sb = if options.profile == Profile::Extreme {
+                    // Match real writer.rs behavior: Singularity-X only runs on superblocks <= 4 MiB.
+                    let include_sx = cls_unique_total <= 4.0 * 1024.0 * 1024.0;
+                    codecs::probe_extreme_superblock(&cls_sample_unique, include_sx)?
+                } else {
+                    codecs::compress_superblock(&cls_sample_unique, options.profile)?
+                };
+                store_bypass = sb.codec == codecs::CodecId::Store;
+                used_columnar = sb.transform == TransformKind::ColumnarCsv;
+                used_singularity_x = sb.codec == codecs::CodecId::SingularityX;
+                sb.payload.len()
+            }
+            ArchiveFormat::TarZst => {
+                let lvl = match options.profile {
+                    Profile::Fast => 3,
+                    Profile::Balanced => 12,
+                    Profile::High => 17,
+                    Profile::Ultra => 19,
+                    Profile::Extreme => 22,
+                };
+                codecs::zstd_codec::compress(&cls_sample_unique, lvl)?.len()
+            }
+            ArchiveFormat::TarGz => {
+                use flate2::write::GzEncoder;
                 use flate2::Compression;
                 use std::io::Write;
                 let lvl = match options.profile {
                     Profile::Fast => 3,
                     Profile::Balanced => 6,
-                    _ => 9,
+                    Profile::High => 8,
+                    Profile::Ultra | Profile::Extreme => 9,
                 };
-                let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(lvl));
-                let _ = enc.write_all(&sample_raw);
-                enc.finish().map(|v| v.len()).unwrap_or(sample_raw.len())
+                let mut enc = GzEncoder::new(Vec::new(), Compression::new(lvl));
+                let _ = enc.write_all(&cls_sample_unique);
+                enc.finish()
+                    .map(|v| v.len())
+                    .unwrap_or(cls_sample_unique.len())
             }
+            ArchiveFormat::TarXz => match options.profile {
+                Profile::Extreme => codecs::lzma_codec::compress_extreme(&cls_sample_unique)?.len(),
+                other => {
+                    let preset = match other {
+                        Profile::Fast => 2,
+                        Profile::Balanced => 5,
+                        Profile::High => 6,
+                        Profile::Ultra => 7,
+                        Profile::Extreme => 9,
+                    };
+                    codecs::lzma_codec::compress(&cls_sample_unique, preset)?.len()
+                }
+            },
+            ArchiveFormat::Zip => {
+                if matches!(options.profile, Profile::Ultra | Profile::Extreme) {
+                    let lvl = if options.profile == Profile::Extreme {
+                        19
+                    } else {
+                        15
+                    };
+                    codecs::zstd_codec::compress(&cls_sample_unique, lvl)?.len()
+                } else {
+                    use flate2::write::DeflateEncoder;
+                    use flate2::Compression;
+                    use std::io::Write;
+                    let lvl = match options.profile {
+                        Profile::Fast => 3,
+                        Profile::Balanced => 6,
+                        _ => 9,
+                    };
+                    let mut enc = DeflateEncoder::new(Vec::new(), Compression::new(lvl));
+                    let _ = enc.write_all(&cls_sample_unique);
+                    enc.finish()
+                        .map(|v| v.len())
+                        .unwrap_or(cls_sample_unique.len())
+                }
+            }
+        };
+        let probe_secs = probe_start.elapsed().as_secs_f64().max(0.0002);
+
+        if used_singularity_x {
+            any_singularity_x = true;
         }
-    };
-    let probe_secs = probe_start.elapsed().as_secs_f64().max(0.0005);
 
-    let dedup_factor = sampled_unique_bytes as f64 / sampled_total_bytes as f64;
-    let codec_factor = if sample_raw.is_empty() {
-        1.0
-    } else {
-        (sample_compressed_len as f64 / sample_raw.len() as f64).min(1.0)
-    };
+        let sample_len_f = cls_sample_unique.len() as f64;
+        let raw_ratio = (sample_comp_len as f64 / sample_len_f).min(1.0);
 
-    let mut est = (total_bytes as f64 * dedup_factor * codec_factor).round() as u64;
+        // Calibrate window-size effects ONLY when extrapolating a smaller sample to a larger block.
+        let eff_win = cls_unique_total.min(sb_target_bytes as f64);
+        let ln_growth = (eff_win / sample_len_f).max(1.0).ln();
+
+        let adjusted_ratio = if !store_bypass && raw_ratio < 0.85 && ln_growth > 0.05 {
+            let ratio_gain = match (options.format, options.profile) {
+                (ArchiveFormat::Pboy, Profile::Extreme) if used_columnar => 0.14,
+                (ArchiveFormat::Pboy, Profile::Extreme) => 0.085,
+                (ArchiveFormat::Pboy, Profile::High) if used_columnar => 0.10,
+                (ArchiveFormat::Pboy, Profile::Ultra) => 0.075,
+                (ArchiveFormat::Pboy, Profile::High) | (ArchiveFormat::TarXz, _) => 0.045,
+                (ArchiveFormat::Pboy, Profile::Balanced) | (ArchiveFormat::TarZst, _) => 0.025,
+                _ => 0.005,
+            };
+            let mult = (1.0 - ratio_gain * ln_growth).clamp(0.45, 1.0);
+            raw_ratio * mult
+        } else {
+            raw_ratio
+        };
+
+        // Separate fixed per-superblock codec setup/allocation time from per-byte encoding time
+        // so scaling up a small probe does NOT multiply one-time table allocations by 20x-100x!
+        let cls_num_sbs = (cls_unique_total / sb_target_bytes as f64).ceil().max(1.0);
+        let setup_secs = if store_bypass {
+            0.0
+        } else {
+            let raw_setup: f64 = match (options.format, options.profile) {
+                (ArchiveFormat::Pboy, Profile::Extreme) if used_singularity_x => 0.11,
+                (ArchiveFormat::Pboy, Profile::Extreme) => 0.08,
+                (ArchiveFormat::Pboy, Profile::Ultra) => 0.04,
+                (ArchiveFormat::Pboy, Profile::High) | (ArchiveFormat::TarXz, _) => 0.025,
+                _ => 0.003,
+            };
+            raw_setup.min(probe_secs * 0.45)
+        };
+        let byte_secs = (probe_secs - setup_secs).max(probe_secs * 0.55);
+
+        let time_window_scale = if !store_bypass && !used_singularity_x && ln_growth > 0.05 {
+            let alpha = match (options.format, options.profile) {
+                (ArchiveFormat::Pboy, Profile::Extreme) => 0.03,
+                (ArchiveFormat::Pboy, Profile::High) | (ArchiveFormat::TarXz, _) => 0.08,
+                (ArchiveFormat::Pboy, Profile::Ultra | Profile::Balanced)
+                | (ArchiveFormat::TarZst, _) => 0.03,
+                _ => 0.0,
+            };
+            1.0 + alpha * ln_growth
+        } else {
+            1.0
+        };
+
+        total_comp_est_bytes += cls_unique_total * adjusted_ratio;
+        total_probe_comp_secs += (setup_secs * cls_num_sbs)
+            + (byte_secs * (cls_unique_total / sample_len_f) * time_window_scale);
+        total_sbs += cls_num_sbs;
+    }
+
+    let mut est = total_comp_est_bytes.round() as u64;
 
     // Add realistic container header/footer + ECC parity + AEAD overhead.
-    let mut metadata_overhead = (files.len() as u64 * 96).max(512);
+    let mut metadata_overhead = match options.format {
+        ArchiveFormat::Pboy => (file_count as u64 * 96).max(512),
+        ArchiveFormat::TarZst | ArchiveFormat::TarGz | ArchiveFormat::TarXz => {
+            (file_count as u64 * 140).max(512)
+        }
+        ArchiveFormat::Zip => (file_count as u64 * 128).max(256),
+    };
     if options.format == ArchiveFormat::Pboy && options.password.is_some() {
-        metadata_overhead += 128; // CryptoHeader + AEAD footer/superblock tags
+        metadata_overhead += 128 + (total_sbs as u64 * 16); // CryptoHeader + AEAD per-block tags
     }
     if options.format == ArchiveFormat::Pboy && options.ecc_percent > 0 {
         let parity_shards = ((16 * options.ecc_percent as usize).div_ceil(100)).clamp(1, 8);
@@ -633,44 +815,74 @@ pub fn estimate_compressed_size(
     }
     est = est.saturating_add(metadata_overhead);
 
-    // Estimate wall-clock compression time from real measured probe throughput + multi-core scaling.
-    let unique_total_bytes = (total_bytes as f64) * dedup_factor;
-    let mut single_core_secs = if sample_raw.is_empty() {
-        0.0
-    } else {
-        probe_secs * (unique_total_bytes / sample_raw.len() as f64)
-    };
-    if options.format == ArchiveFormat::Pboy && !store_bypass {
-        if options.profile == Profile::Ultra && probe_profile != Profile::Ultra {
-            // Account for CM-Singularity + parallel engine racing on compressible superblocks.
-            single_core_secs *= 2.4;
-        } else if options.profile == Profile::Extreme && probe_profile != Profile::Extreme {
-            // Account for 16 MiB superblocks + parallel tournament + automatic deep verify.
-            single_core_secs *= 4.2;
+    // Accurate wall-clock concurrency scaling matching writer.rs worker_memory_estimate().
+    let total_cores = options.effective_threads() as f64;
+    let parallel_div = match options.format {
+        ArchiveFormat::Pboy => {
+            let max_workers_by_mem =
+                (options.max_memory_bytes / options.profile.worker_memory_estimate().max(1)).max(1)
+                    as f64;
+            let outer_workers = total_cores
+                .min(max_workers_by_mem)
+                .min(total_sbs.max(1.0))
+                .max(1.0);
+            match options.profile {
+                // In Ultra, CM-Singularity dominates single-block wall time on 1 core, so multiple
+                // superblocks still scale strongly across worker threads (~0.60 efficiency).
+                Profile::Ultra => 1.0 + (outer_workers - 1.0) * 0.60,
+                // In Extreme, parallel tournament saturates ~2-3 cores per superblock.
+                Profile::Extreme => {
+                    let inner_cores = total_cores.min(2.5).max(1.0);
+                    let extra_workers = (total_cores / inner_cores).min(outer_workers).max(1.0);
+                    1.0 + (extra_workers - 1.0) * 0.75
+                }
+                Profile::Fast | Profile::Balanced | Profile::High => {
+                    1.0 + (outer_workers - 1.0) * 0.85
+                }
+            }
         }
-    }
-    let sb_size = options.profile.superblock_size() as f64;
-    let num_sbs = (unique_total_bytes / sb_size).ceil().max(1.0);
-    let parallel_workers = match options.format {
-        ArchiveFormat::Pboy => (options.effective_threads() as f64).min(num_sbs).max(1.0),
         _ => 1.0,
     };
-    // Add streaming disk I/O + FastCDC/BLAKE3 baseline (~350 MB/s).
-    let io_secs = total_bytes as f64 / (350.0 * 1024.0 * 1024.0);
-    let ecc_secs = if options.format == ArchiveFormat::Pboy && options.ecc_percent > 0 {
-        est as f64 / (250.0 * 1024.0 * 1024.0)
+
+    let comp_wall_secs = total_probe_comp_secs / parallel_div;
+
+    // Realistic I/O, FastCDC, KDF, AEAD, ECC, and post-write verify overheads.
+    let io_secs = (total_bytes as f64 / (300.0 * 1024.0 * 1024.0))
+        + (file_count as f64 * 0.00008)
+        + 0.015;
+    let crypto_secs = if options.format == ArchiveFormat::Pboy && options.password.is_some() {
+        0.22 + (est as f64 / (400.0 * 1024.0 * 1024.0))
     } else {
         0.0
     };
-    let total_secs = (single_core_secs / parallel_workers) + io_secs + ecc_secs;
+    let ecc_secs = if options.format == ArchiveFormat::Pboy && options.ecc_percent > 0 {
+        est as f64 / (180.0 * 1024.0 * 1024.0)
+    } else {
+        0.0
+    };
+    let verify_secs = if options.format == ArchiveFormat::Pboy && options.verify_after_write {
+        if options.profile == Profile::Extreme {
+            if any_singularity_x {
+                comp_wall_secs * 0.25
+            } else {
+                total_unique_est_bytes / (95.0 * 1024.0 * 1024.0)
+            }
+        } else {
+            est as f64 / (450.0 * 1024.0 * 1024.0)
+        }
+    } else {
+        0.0
+    };
+
+    let total_secs = comp_wall_secs + io_secs + crypto_secs + ecc_secs + verify_secs;
     let estimated_duration_ms = (total_secs * 1000.0).round() as u64;
 
     Ok(SizeEstimate {
         original_bytes: total_bytes,
         estimated_bytes: est,
         estimated_duration_ms,
-        file_count: files.len(),
-        is_exact: sampled_total_bytes >= total_bytes,
+        file_count,
+        is_exact: total_sampled_bytes >= total_bytes && buckets.len() <= 1,
     })
 }
 

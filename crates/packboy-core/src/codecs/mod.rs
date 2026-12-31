@@ -182,6 +182,66 @@ pub fn compress_superblock(raw: &[u8], profile: Profile) -> Result<CompressedSup
     })
 }
 
+/// Fast-path probe used by `estimate_compressed_size` for `Profile::Extreme`:
+/// runs the exact `Extreme` pre-conditioning + parallel tournament, allowing the caller to match
+/// whether full superblocks will include `Singularity-X` (`<= 4 MiB`) or skip it (`> 4 MiB`).
+pub(crate) fn probe_extreme_superblock(
+    raw: &[u8],
+    include_singularity_x: bool,
+) -> Result<CompressedSuperblock> {
+    let raw_blake3 = *blake3::hash(raw).as_bytes();
+    let raw_len = raw.len() as u32;
+    if raw.is_empty() {
+        return Ok(CompressedSuperblock {
+            codec: CodecId::Store,
+            transform: TransformKind::None,
+            raw_len: 0,
+            transformed_len: 0,
+            payload: Vec::new(),
+            raw_blake3,
+            comp_blake3: raw_blake3,
+        });
+    }
+    let analysis = analyze_block(raw);
+    let (transform, prepared) = apply_preconditioning(raw, &analysis, Profile::Extreme);
+    if transform == TransformKind::None && analysis.class == ContentClass::HighEntropy {
+        return Ok(CompressedSuperblock {
+            codec: CodecId::Store,
+            transform: TransformKind::None,
+            raw_len,
+            transformed_len: raw_len,
+            payload: raw.to_vec(),
+            raw_blake3,
+            comp_blake3: raw_blake3,
+        });
+    }
+
+    let (final_transform, best_codec, final_transformed_len, best_payload) =
+        race_extreme_engines_impl(raw, &prepared, transform, analysis.class, include_singularity_x)?;
+
+    if best_payload.len() >= raw.len() {
+        return Ok(CompressedSuperblock {
+            codec: CodecId::Store,
+            transform: TransformKind::None,
+            raw_len,
+            transformed_len: raw_len,
+            payload: raw.to_vec(),
+            raw_blake3,
+            comp_blake3: raw_blake3,
+        });
+    }
+    let comp_blake3 = *blake3::hash(&best_payload).as_bytes();
+    Ok(CompressedSuperblock {
+        codec: best_codec,
+        transform: final_transform,
+        raw_len,
+        transformed_len: final_transformed_len,
+        payload: best_payload,
+        raw_blake3,
+        comp_blake3,
+    })
+}
+
 /// Races Zstd-19, Brotli-11, LZMA2, and Packboy's pure-Rust CM-Singularity in parallel,
 /// returning the strictly smallest lossless representation!
 fn race_ultra_engines(data: &[u8], class: ContentClass) -> Result<(CodecId, Vec<u8>)> {
@@ -238,6 +298,16 @@ fn race_extreme_engines(
     transform: TransformKind,
     class: ContentClass,
 ) -> Result<(TransformKind, CodecId, u32, Vec<u8>)> {
+    race_extreme_engines_impl(raw, prepared, transform, class, true)
+}
+
+fn race_extreme_engines_impl(
+    raw: &[u8],
+    prepared: &[u8],
+    transform: TransformKind,
+    class: ContentClass,
+    allow_singularity_x: bool,
+) -> Result<(TransformKind, CodecId, u32, Vec<u8>)> {
     #[derive(Clone, Copy)]
     struct Candidate {
         use_raw: bool,
@@ -265,7 +335,8 @@ fn race_extreme_engines(
 
     // Singularity-X 14-model neural mixer runs on blocks <= 4 MiB (excels on text, source,
     // columnar CSV, and preconditioned streams while keeping multi-GB streaming practical).
-    if prepared.len() <= 4 * 1024 * 1024 && class != ContentClass::HighEntropy {
+    if allow_singularity_x && prepared.len() <= 4 * 1024 * 1024 && class != ContentClass::HighEntropy
+    {
         candidates.push(Candidate {
             use_raw: false,
             codec: CodecId::SingularityX,
@@ -287,7 +358,10 @@ fn race_extreme_engines(
                 use_raw: true,
                 codec: CodecId::BwtRange,
             });
-            if raw.len() <= 4 * 1024 * 1024 && class != ContentClass::HighEntropy {
+            if allow_singularity_x
+                && raw.len() <= 4 * 1024 * 1024
+                && class != ContentClass::HighEntropy
+            {
                 candidates.push(Candidate {
                     use_raw: true,
                     codec: CodecId::SingularityX,

@@ -1,7 +1,8 @@
 use crate::app::{Message, PackboyApp};
 use crate::theme;
 use iced::widget::{
-    button, column, container, horizontal_rule, row, scrollable, text, text_input, toggler, Space,
+    button, column, container, horizontal_rule, row, scrollable, text, text_input, toggler,
+    tooltip, Space,
 };
 use iced::{Alignment, Element, Length};
 use packboy_core::profile::{ArchiveFormat, Profile};
@@ -59,22 +60,38 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
     // 4. Default Profile selector
     let mut profile_pills = row![].spacing(6);
     for p in Profile::ALL {
+        let btn = button(text(p.name()).size(12))
+            .padding([6, 13])
+            .style(theme::pill_button(s.default_profile == p))
+            .on_press(Message::SetDefaultProfile(p));
         profile_pills = profile_pills.push(
-            button(text(p.name()).size(12))
-                .padding([6, 13])
-                .style(theme::pill_button(s.default_profile == p))
-                .on_press(Message::SetDefaultProfile(p)),
+            tooltip(
+                btn,
+                container(text(crate::views::compress::profile_tooltip(p)).size(11).color(theme::TEXT_PRIMARY))
+                    .padding([6, 10])
+                    .style(theme::tooltip_style),
+                tooltip::Position::Top,
+            )
+            .gap(6),
         );
     }
 
     // 5. Default Format selector
     let mut format_pills = row![].spacing(6);
     for f in ArchiveFormat::ALL {
+        let btn = button(text(format!(".{}", f.extension())).size(12))
+            .padding([6, 12])
+            .style(theme::pill_button(s.default_format == f))
+            .on_press(Message::SetDefaultFormat(f));
         format_pills = format_pills.push(
-            button(text(format!(".{}", f.extension())).size(12))
-                .padding([6, 12])
-                .style(theme::pill_button(s.default_format == f))
-                .on_press(Message::SetDefaultFormat(f)),
+            tooltip(
+                btn,
+                container(text(crate::views::compress::format_tooltip(f)).size(11).color(theme::TEXT_PRIMARY))
+                    .padding([6, 10])
+                    .style(theme::tooltip_style),
+                tooltip::Position::Top,
+            )
+            .gap(6),
         );
     }
 

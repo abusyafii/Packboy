@@ -318,7 +318,11 @@ impl PackboyApp {
 
         self.estimating = true;
         let inputs: Vec<PathBuf> = self.staged_items.iter().map(|i| i.path.clone()).collect();
-        let opts = self.build_compress_options();
+        let mut opts = self.build_compress_options();
+        // Reflect Argon2id KDF + AEAD overhead immediately as soon as Encrypt toggle is enabled.
+        if self.encrypt_enabled && self.format == ArchiveFormat::Pboy && opts.password.is_none() {
+            opts.password = Some("__estimate_placeholder__".to_string());
+        }
 
         Task::perform(
             async move {
@@ -363,6 +367,7 @@ impl PackboyApp {
             Message::SetMaxMemoryMb(mb) => {
                 self.settings.max_memory_mb = mb;
                 self.settings.save();
+                return self.trigger_estimate();
             }
             Message::SetEccPercent(pct) => {
                 self.settings.ecc_percent = pct;
@@ -532,6 +537,7 @@ impl PackboyApp {
                 self.verify_after_write = v;
                 self.settings.verify_after_write = v;
                 self.settings.save();
+                return self.trigger_estimate();
             }
             Message::EstimateReady(seq, est) => {
                 if seq == self.estimate_seq {

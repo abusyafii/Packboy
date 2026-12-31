@@ -2,7 +2,7 @@ use crate::app::{Message, PackboyApp};
 use crate::{logo, theme};
 use iced::widget::{
     button, column, container, horizontal_rule, progress_bar, row, scrollable, text, text_input,
-    toggler, Space,
+    toggler, tooltip, Space,
 };
 use iced::{Alignment, Element, Length, Padding};
 use packboy_core::profile::{ArchiveFormat, Profile};
@@ -148,12 +148,11 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
     // Single unified row: PROFILE | FORMAT | INTEGRITY | OUTPUT
     let mut profile_row = row![].spacing(2);
     for p in Profile::ALL {
-        profile_row = profile_row.push(
-            button(text(p.name()).size(11))
-                .padding([6, 8])
-                .style(theme::segment_button(app.profile == p))
-                .on_press(Message::SelectProfile(p)),
-        );
+        let btn = button(text(p.name()).size(11))
+            .padding([6, 8])
+            .style(theme::segment_button(app.profile == p))
+            .on_press(Message::SelectProfile(p));
+        profile_row = profile_row.push(styled_tooltip(btn, profile_tooltip(p)));
     }
     let profile_group = column![
         text("PROFILE").size(10).color(theme::TEXT_MUTED),
@@ -167,12 +166,11 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
 
     let mut format_row = row![].spacing(2);
     for f in ArchiveFormat::ALL {
-        format_row = format_row.push(
-            button(text(format!(".{}", f.extension())).size(11))
-                .padding([6, 8])
-                .style(theme::segment_button(app.format == f))
-                .on_press(Message::SelectFormat(f)),
-        );
+        let btn = button(text(format!(".{}", f.extension())).size(11))
+            .padding([6, 8])
+            .style(theme::segment_button(app.format == f))
+            .on_press(Message::SelectFormat(f));
+        format_row = format_row.push(styled_tooltip(btn, format_tooltip(f)));
     }
     let format_group = column![
         text("FORMAT").size(10).color(theme::TEXT_MUTED),
@@ -225,28 +223,49 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
         .align_y(Alignment::End);
 
     if app.format == ArchiveFormat::Pboy {
+        let encrypt_toggle = styled_tooltip(
+            toggler(app.encrypt_enabled)
+                .label("Encrypt")
+                .on_toggle(Message::ToggleEncrypt)
+                .size(15)
+                .text_size(12)
+                .style(theme::matte_toggler_style),
+            "Encrypt — Argon2id + XChaCha20-Poly1305\nPassword-protects archive data, filenames, folder tree, and metadata.",
+        );
+        let ecc_pct = app.settings.ecc_percent;
+        let ecc_toggle = styled_tooltip(
+            toggler(app.ecc_enabled)
+                .label(format!("ECC {ecc_pct}%"))
+                .on_toggle(Message::ToggleEcc)
+                .size(15)
+                .text_size(12)
+                .style(theme::matte_toggler_style),
+            format!(
+                "Reed-Solomon ECC ({ecc_pct}% parity)\nAdds self-healing parity so bit-rot or damaged blocks can be repaired in-place."
+            ),
+        );
+        let blake3_tip = if app.profile == Profile::Extreme {
+            "BLAKE3 Deep Verify (auto on Extreme)\nVerifies hashes AND full in-memory decode + raw BLAKE3 after writing."
+        } else {
+            "BLAKE3 Post-Write Verify\nReads back the archive after writing to confirm 100% cryptographic integrity."
+        };
+        let blake3_toggle = styled_tooltip(
+            toggler(app.verify_after_write)
+                .label("BLAKE3")
+                .on_toggle(Message::ToggleVerifyAfter)
+                .size(15)
+                .text_size(12)
+                .style(theme::matte_toggler_style),
+            blake3_tip,
+        );
+
         let integrity_controls = container(
             row![
-                toggler(app.encrypt_enabled)
-                    .label("Encrypt")
-                    .on_toggle(Message::ToggleEncrypt)
-                    .size(15)
-                    .text_size(12)
-                    .style(theme::matte_toggler_style),
+                encrypt_toggle,
                 Space::with_width(10),
-                toggler(app.ecc_enabled)
-                    .label(format!("ECC {}%", app.settings.ecc_percent))
-                    .on_toggle(Message::ToggleEcc)
-                    .size(15)
-                    .text_size(12)
-                    .style(theme::matte_toggler_style),
+                ecc_toggle,
                 Space::with_width(10),
-                toggler(app.verify_after_write)
-                    .label("BLAKE3")
-                    .on_toggle(Message::ToggleVerifyAfter)
-                    .size(15)
-                    .text_size(12)
-                    .style(theme::matte_toggler_style),
+                blake3_toggle,
             ]
             .align_y(Alignment::Center),
         )
@@ -667,4 +686,59 @@ pub fn error_strip<'a>(msg: &'a str) -> Element<'a, Message> {
     .width(Length::Fill)
     .style(theme::section_tint_style)
     .into()
+}
+
+fn styled_tooltip<'a>(
+    content: impl Into<Element<'a, Message>>,
+    tip: impl Into<String>,
+) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(tip.into()).size(11).color(theme::TEXT_PRIMARY))
+            .padding([6, 10])
+            .style(theme::tooltip_style),
+        tooltip::Position::Top,
+    )
+    .gap(6)
+    .into()
+}
+
+pub fn profile_tooltip(p: Profile) -> &'static str {
+    match p {
+        Profile::Fast => {
+            "Fast — Maximum speed\nStreaming Zstd-3 + FastCDC dedup. Best for rapid transfers & daily backups."
+        }
+        Profile::Balanced => {
+            "Balanced — Everyday default\nAdaptive Zstd-15 / Brotli-6 + binary & numeric filters. Great speed & ratio."
+        }
+        Profile::High => {
+            "High — Strong compression\nSolid LZMA2 & Brotli-11 + Columnar CSV & Deflate precomp. Ideal for storage."
+        }
+        Profile::Ultra => {
+            "Ultra — Multi-engine race\nRaces LZMA2, Brotli-11, Zstd-19 & CM-Singularity per block for high density."
+        }
+        Profile::Extreme => {
+            "Extreme — Maximum shrinkage\n16 MiB blocks + Columnar/LZP + BWT-Range + LZMA2-64M + 14-model Singularity-X\nwith automatic deep decode verification (slowest, smallest output)."
+        }
+    }
+}
+
+pub fn format_tooltip(f: ArchiveFormat) -> &'static str {
+    match f {
+        ArchiveFormat::Pboy => {
+            ".pboy — Packboy Native (Recommended)\nSupports global dedup, Extreme/Ultra engines, seekable extract, encryption & ECC."
+        }
+        ArchiveFormat::TarZst => {
+            ".tar.zst — Zstandard Tarball\nFast, widely supported modern Linux format. No encryption or ECC."
+        }
+        ArchiveFormat::TarGz => {
+            ".tar.gz — Gzip Tarball\nClassic universal Unix/Linux compatibility everywhere. Lower ratio."
+        }
+        ArchiveFormat::TarXz => {
+            ".tar.xz — XZ / LZMA2 Tarball\nHigh-ratio standard Linux archive. Slower, single-stream."
+        }
+        ArchiveFormat::Zip => {
+            ".zip — Universal ZIP\nOpens natively on Windows, macOS & Linux without extra software."
+        }
+    }
 }
