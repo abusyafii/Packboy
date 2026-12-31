@@ -25,6 +25,7 @@ pub fn compress_tar_zst(
         Profile::Balanced => 12,
         Profile::High => 17,
         Profile::Ultra => 19,
+        Profile::Extreme => 22,
     };
 
     if let Some(parent) = output_path.parent() {

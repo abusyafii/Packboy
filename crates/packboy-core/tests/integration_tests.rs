@@ -1188,3 +1188,292 @@ fn incremental_delta_backup_reuses_files_and_subfile_chunks_with_merkle_check() 
         b"incremental snapshot note"
     );
 }
+
+#[test]
+fn extreme_profile_beats_ultra_and_standard_formats_bit_exact() {
+    let tmp = TempDir::new().unwrap();
+    let corpus = tmp.path().join("extreme_corpus");
+    build_mixed_corpus(&corpus);
+
+    // Add a realistic ~160 KiB structured CSV table where ColumnarCsv + Extreme codecs excel.
+    let mut csv = String::from("timestamp,node_id,region,status,latency_ms,payload_bytes,service\n");
+    let regions = ["ap-southeast-1", "us-east-1", "eu-central-1", "ap-northeast-1"];
+    let statuses = ["200", "200", "200", "201", "204", "304", "502"];
+    let services = ["gateway-edge", "auth-verifier", "billing-worker", "search-index"];
+    for i in 0..2_600usize {
+        csv.push_str(&format!(
+            "2026-12-31T08:{:02}:{:02}Z,node-{:04},{},{},{},{},{}\n",
+            (i / 60) % 60,
+            i % 60,
+            i % 64,
+            regions[i % regions.len()],
+            statuses[i % statuses.len()],
+            10 + (i * 7) % 180,
+            512 + (i * 13) % 8192,
+            services[i % services.len()],
+        ));
+    }
+    fs::write(corpus.join("data/telemetry.csv"), csv.as_bytes()).unwrap();
+
+    let reporter = ProgressReporter::noop();
+    let cancel = CancelToken::new();
+
+    let pboy_extreme = tmp.path().join("out_extreme.pboy");
+    let s_extreme = packboy_core::compress(
+        &[corpus.clone()],
+        &pboy_extreme,
+        &CompressOptions {
+            profile: Profile::Extreme,
+            format: ArchiveFormat::Pboy,
+            verify_after_write: true, // automatically invokes deep decode + raw_blake3 verification!
+            ..Default::default()
+        },
+        &reporter,
+        &cancel,
+    )
+    .unwrap();
+    assert!(s_extreme.verified);
+
+    let pboy_ultra = tmp.path().join("out_ultra.pboy");
+    let s_ultra = packboy_core::compress(
+        &[corpus.clone()],
+        &pboy_ultra,
+        &CompressOptions {
+            profile: Profile::Ultra,
+            format: ArchiveFormat::Pboy,
+            verify_after_write: true,
+            ..Default::default()
+        },
+        &reporter,
+        &cancel,
+    )
+    .unwrap();
+
+    let tar_zst = tmp.path().join("out.tar.zst");
+    let s_tarzst = packboy_core::compress(
+        &[corpus.clone()],
+        &tar_zst,
+        &CompressOptions {
+            profile: Profile::Balanced,
+            format: ArchiveFormat::TarZst,
+            ..Default::default()
+        },
+        &reporter,
+        &cancel,
+    )
+    .unwrap();
+
+    let zip_out = tmp.path().join("out.zip");
+    let s_zip = packboy_core::compress(
+        &[corpus.clone()],
+        &zip_out,
+        &CompressOptions {
+            profile: Profile::Balanced,
+            format: ArchiveFormat::Zip,
+            ..Default::default()
+        },
+        &reporter,
+        &cancel,
+    )
+    .unwrap();
+
+    assert!(
+        s_extreme.compressed_bytes <= s_ultra.compressed_bytes,
+        "Extreme ({} B) should be <= Ultra ({} B)",
+        s_extreme.compressed_bytes,
+        s_ultra.compressed_bytes
+    );
+    assert!(
+        s_extreme.compressed_bytes < s_tarzst.compressed_bytes,
+        "Extreme ({} B) should beat .tar.zst ({} B)",
+        s_extreme.compressed_bytes,
+        s_tarzst.compressed_bytes
+    );
+    assert!(
+        s_extreme.compressed_bytes < s_zip.compressed_bytes,
+        "Extreme ({} B) should beat .zip ({} B)",
+        s_extreme.compressed_bytes,
+        s_zip.compressed_bytes
+    );
+
+    // Explicit deep verification must pass 100%.
+    let deep_report = packboy_core::verify_deep(&pboy_extreme, None, &reporter, &cancel).unwrap();
+    assert!(deep_report.is_healthy());
+    assert_eq!(
+        deep_report.healthy_superblocks,
+        deep_report.total_superblocks
+    );
+
+    // Extract and assert every file (including telemetry.csv) is 100% bit-exact.
+    let extracted = tmp.path().join("extracted_extreme");
+    packboy_core::extract(&pboy_extreme, &extracted, None, &reporter, &cancel).unwrap();
+    assert_dirs_bit_exact(&corpus, &extracted);
+    assert_eq!(
+        fs::read(corpus.join("data/telemetry.csv")).unwrap(),
+        fs::read(extracted.join("extreme_corpus/data/telemetry.csv")).unwrap()
+    );
+}
+
+#[test]
+fn extreme_profile_with_encryption_and_ecc_self_healing() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let tmp = TempDir::new().unwrap();
+    let corpus = tmp.path().join("vault_src");
+    fs::create_dir_all(&corpus).unwrap();
+
+    let mut csv = String::from("id,email,plan,balance,country\n");
+    for i in 0..1_200usize {
+        csv.push_str(&format!(
+            "{i},user{i}@example.org,{},{},{}\n",
+            if i % 3 == 0 { "pro" } else { "free" },
+            (i * 19) % 5000,
+            ["ID", "SG", "JP", "DE"][i % 4]
+        ));
+    }
+    fs::write(corpus.join("customers.csv"), csv.as_bytes()).unwrap();
+    fs::write(
+        corpus.join("app.rs"),
+        "fn main() { println!(\"packboy extreme vault\"); }\n".repeat(400),
+    )
+    .unwrap();
+
+    let archive = tmp.path().join("extreme_vault.pboy");
+    let pw = "extreme-vault-2026!";
+    let reporter = ProgressReporter::noop();
+    let cancel = CancelToken::new();
+
+    let summary = packboy_core::compress(
+        &[corpus.clone()],
+        &archive,
+        &CompressOptions {
+            profile: Profile::Extreme,
+            format: ArchiveFormat::Pboy,
+            ecc_percent: 10,
+            verify_after_write: true,
+            password: Some(pw.into()),
+            ..Default::default()
+        },
+        &reporter,
+        &cancel,
+    )
+    .unwrap();
+    assert!(summary.verified);
+    assert!(summary.encrypted);
+
+    // Inject bit-rot corruption into the first superblock payload!
+    let (_hdr, idx) =
+        packboy_core::format::reader::read_index_with_password(&archive, Some(pw)).unwrap();
+    assert!(!idx.superblocks.is_empty());
+    let sb0 = &idx.superblocks[0];
+    {
+        let mut f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&archive)
+            .unwrap();
+        let corrupt_len = (sb0.comp_len as usize).min(32);
+        f.seek(SeekFrom::Start(sb0.payload_offset)).unwrap();
+        f.write_all(&vec![0xA5u8; corrupt_len]).unwrap();
+        f.sync_all().unwrap();
+    }
+
+    // Deep verify detects corruption AND confirms it is ECC-recoverable with valid deep decode!
+    let damaged =
+        packboy_core::verify_deep(&archive, Some(pw), &reporter, &cancel).unwrap();
+    assert!(!damaged.is_healthy());
+    assert_eq!(damaged.corrupted_superblocks, 1);
+    assert_eq!(damaged.unrecoverable_superblocks, 0);
+
+    // Repair in-place and re-run deep verification!
+    let repaired =
+        packboy_core::repair_with_password(&archive, Some(pw), &reporter, &cancel).unwrap();
+    assert_eq!(repaired.repaired_superblocks, 1);
+    assert!(repaired.is_healthy());
+
+    let after_deep =
+        packboy_core::verify_deep(&archive, Some(pw), &reporter, &cancel).unwrap();
+    assert!(after_deep.is_healthy());
+
+    // Extract with password and confirm 100% bit-exact restoration.
+    let out_dir = tmp.path().join("vault_restored");
+    packboy_core::extract_with_password(&archive, &out_dir, None, Some(pw), &reporter, &cancel)
+        .unwrap();
+    assert_eq!(
+        fs::read(corpus.join("customers.csv")).unwrap(),
+        fs::read(out_dir.join("vault_src/customers.csv")).unwrap()
+    );
+    assert_eq!(
+        fs::read(corpus.join("app.rs")).unwrap(),
+        fs::read(out_dir.join("vault_src/app.rs")).unwrap()
+    );
+}
+
+#[test]
+fn extreme_profile_bounded_memory_large_multi_superblock() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("big_extreme");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    // 1. 17.5 MiB high-entropy stream forces >16 MiB superblock boundary split (2+ superblocks)
+    //    while staying fast in debug tests via instant entropy bypass.
+    let mut rng = 0xCAFE_BABE_1234_5678u64;
+    let big_bin: Vec<u8> = (0..(17 * 1024 * 1024 + 512 * 1024))
+        .map(|_| {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 56) as u8
+        })
+        .collect();
+    fs::write(src_dir.join("media_stream.bin"), &big_bin).unwrap();
+
+    // 2. Structured CSV file in a separate content-class superblock exercises Extreme engines.
+    let mut csv = String::from("ts,sensor,temp_c,humidity,zone\n");
+    for i in 0..1_500usize {
+        csv.push_str(&format!(
+            "173560{:04},S-{:03},{:.1},{:.1},Z{}\n",
+            i,
+            i % 32,
+            20.0 + (i % 15) as f32 * 0.5,
+            45.0 + (i % 20) as f32 * 0.5,
+            i % 5
+        ));
+    }
+    fs::write(src_dir.join("sensors.csv"), csv.as_bytes()).unwrap();
+
+    let archive = tmp.path().join("big_extreme.pboy");
+    let reporter = ProgressReporter::noop();
+    let cancel = CancelToken::new();
+
+    let summary = packboy_core::compress(
+        &[src_dir.clone()],
+        &archive,
+        &CompressOptions {
+            profile: Profile::Extreme,
+            format: ArchiveFormat::Pboy,
+            max_memory_bytes: 256 * 1024 * 1024, // strictly bounds workers to 1 (256 / 192 = 1)
+            verify_after_write: true,
+            ..Default::default()
+        },
+        &reporter,
+        &cancel,
+    )
+    .unwrap();
+
+    assert!(summary.verified);
+    assert!(
+        summary.superblock_count >= 3,
+        "expected >=3 superblocks for 17.5 MiB + CSV at 16 MiB target, got {}",
+        summary.superblock_count
+    );
+
+    let extracted = tmp.path().join("big_extreme_out");
+    packboy_core::extract(&archive, &extracted, None, &reporter, &cancel).unwrap();
+    assert_eq!(
+        fs::read(src_dir.join("media_stream.bin")).unwrap(),
+        fs::read(extracted.join("big_extreme/media_stream.bin")).unwrap()
+    );
+    assert_eq!(
+        fs::read(src_dir.join("sensors.csv")).unwrap(),
+        fs::read(extracted.join("big_extreme/sensors.csv")).unwrap()
+    );
+}

@@ -40,6 +40,7 @@ impl PboyHeader {
             Profile::Balanced => 1,
             Profile::High => 2,
             Profile::Ultra => 3,
+            Profile::Extreme => 4,
         };
         buf[13] = self.ecc_percent;
         buf
@@ -56,6 +57,7 @@ impl PboyHeader {
             1 => Profile::Balanced,
             2 => Profile::High,
             3 => Profile::Ultra,
+            4 => Profile::Extreme,
             _ => Profile::Balanced,
         };
         let ecc_percent = buf[13];
@@ -140,6 +142,7 @@ impl PboyTrailerV2 {
             Profile::Balanced => 1,
             Profile::High => 2,
             Profile::Ultra => 3,
+            Profile::Extreme => 4,
         };
         buf[69] = self.ecc_percent;
         let tag = Self::compute_tag(&buf[0..72]);
@@ -169,6 +172,7 @@ impl PboyTrailerV2 {
             1 => Profile::Balanced,
             2 => Profile::High,
             3 => Profile::Ultra,
+            4 => Profile::Extreme,
             _ => Profile::Balanced,
         };
         let ecc_percent = buf[69];

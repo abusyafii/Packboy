@@ -1,6 +1,7 @@
 pub mod mixer;
 pub mod models;
 pub mod range_coder;
+pub mod singularity_x;
 
 use crate::error::{PackboyError, Result};
 use mixer::LogisticMixer;

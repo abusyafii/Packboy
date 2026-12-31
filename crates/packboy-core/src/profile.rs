@@ -15,14 +15,19 @@ pub enum Profile {
     /// Maximum lossless density: Global dedup + verified pre-conditioning + multi-engine race
     /// including Packboy's pure-Rust CM-Singularity logistic context-mixing engine.
     Ultra,
+    /// Extreme lossless density: 16 MiB superblocks + Columnar CSV / LZP pre-conditioners +
+    /// parallel tournament (LZMA2-64M, Brotli-16M, Zstd-22 LDM, BWT-Range, 14-model Singularity-X)
+    /// with automatic deep post-write decode verification.
+    Extreme,
 }
 
 impl Profile {
-    pub const ALL: [Profile; 4] = [
+    pub const ALL: [Profile; 5] = [
         Profile::Fast,
         Profile::Balanced,
         Profile::High,
         Profile::Ultra,
+        Profile::Extreme,
     ];
 
     pub fn name(self) -> &'static str {
@@ -31,6 +36,7 @@ impl Profile {
             Profile::Balanced => "Balanced",
             Profile::High => "High",
             Profile::Ultra => "Ultra",
+            Profile::Extreme => "Extreme",
         }
     }
 
@@ -40,21 +46,35 @@ impl Profile {
             Profile::Balanced => "Adaptive Zstd/Brotli + binary & numeric pre-conditioning",
             Profile::High => "Solid LZMA2 & Brotli-11 + full semantic pre-conditioning",
             Profile::Ultra => "Multi-engine race (LZMA2 vs Brotli vs CM-Singularity) + Deflate precomp",
+            Profile::Extreme => "16 MiB superblocks + Columnar/LZP + BWT-Range + LZMA2-64M + 14-model Singularity-X",
         }
     }
 
     /// Target uncompressed superblock size in bytes for bounded memory streaming.
     pub fn superblock_size(self) -> usize {
         match self {
-            Profile::Fast => 2 * 1024 * 1024,     // 2 MiB
-            Profile::Balanced => 4 * 1024 * 1024, // 4 MiB
-            Profile::High => 8 * 1024 * 1024,     // 8 MiB
-            Profile::Ultra => 2 * 1024 * 1024,    // 2 MiB (keeps CM-Singularity fast & parallel)
+            Profile::Fast => 2 * 1024 * 1024,      // 2 MiB
+            Profile::Balanced => 4 * 1024 * 1024,  // 4 MiB
+            Profile::High => 8 * 1024 * 1024,      // 8 MiB
+            Profile::Ultra => 2 * 1024 * 1024,     // 2 MiB (keeps CM-Singularity fast & parallel)
+            Profile::Extreme => 16 * 1024 * 1024,  // 16 MiB superblocks for extreme long-range density
+        }
+    }
+
+    /// Approximate peak RAM footprint per concurrent compression worker thread.
+    /// Used to bound concurrency inside `--max-mem-mb` even on multi-GB files.
+    pub fn worker_memory_estimate(self) -> usize {
+        match self {
+            Profile::Fast => self.superblock_size() * 3,
+            Profile::Balanced => self.superblock_size() * 3,
+            Profile::High => self.superblock_size() * 4,
+            Profile::Ultra => 64 * 1024 * 1024,
+            Profile::Extreme => 192 * 1024 * 1024,
         }
     }
 
     pub fn enable_deflate_precomp(self) -> bool {
-        matches!(self, Profile::High | Profile::Ultra)
+        matches!(self, Profile::High | Profile::Ultra | Profile::Extreme)
     }
 
     pub fn enable_preconditioning(self) -> bool {

@@ -531,7 +531,8 @@ pub fn write_pboy(
     }
 
     let superblock_target = options.profile.superblock_size();
-    let max_workers_by_mem = (options.max_memory_bytes / (superblock_target * 3).max(1)).max(1);
+    let worker_mem = options.profile.worker_memory_estimate().max(1);
+    let max_workers_by_mem = (options.max_memory_bytes / worker_mem).max(1);
     let num_workers = options.effective_threads().min(max_workers_by_mem).max(1);
 
     // Choose finer FastCDC chunking for smaller total inputs so dedup still kicks in effectively.
@@ -1042,15 +1043,22 @@ pub fn write_pboy(
 
     let mut verified = false;
     if options.verify_after_write {
-        let report = crate::format::reader::verify_pboy_with_password(
+        let deep_verify = options.profile == crate::profile::Profile::Extreme;
+        let report = crate::format::reader::verify_pboy_deep(
             output_path,
             options.password.as_deref(),
+            deep_verify,
             reporter,
             cancel,
         )?;
         if !report.is_healthy() {
             return Err(PackboyError::ChecksumMismatch(
-                "post-write BLAKE3 verification failed".into(),
+                if deep_verify {
+                    "post-write deep decode + BLAKE3 verification failed"
+                } else {
+                    "post-write BLAKE3 verification failed"
+                }
+                .into(),
             ));
         }
         verified = true;

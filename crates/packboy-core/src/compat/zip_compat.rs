@@ -27,6 +27,7 @@ pub fn compress_zip(
         Profile::Balanced => (CompressionMethod::Deflated, Some(6)),
         Profile::High => (CompressionMethod::Deflated, Some(9)),
         Profile::Ultra => (CompressionMethod::Zstd, Some(15)),
+        Profile::Extreme => (CompressionMethod::Zstd, Some(19)),
     };
 
     if let Some(parent) = output_path.parent() {

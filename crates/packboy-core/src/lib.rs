@@ -303,6 +303,19 @@ pub fn verify_with_password(
     format::reader::verify_pboy_with_password(resolved.path(), password, reporter, cancel)
 }
 
+/// Performs full deep verification of a `.pboy` archive: checks header/footer/Merkle/payload
+/// BLAKE3 hashes AND decrypts, decompresses, reverts pre-conditioning, and checks `raw_blake3`
+/// of every superblock in memory without writing to disk.
+pub fn verify_deep(
+    archive_path: &Path,
+    password: Option<&str>,
+    reporter: &ProgressReporter,
+    cancel: &CancelToken,
+) -> Result<IntegrityReport> {
+    let resolved = split::ResolvedArchive::open(archive_path)?;
+    format::reader::verify_pboy_deep(resolved.path(), password, true, reporter, cancel)
+}
+
 /// Repairs a damaged `.pboy` archive in-place using Reed-Solomon ECC parity shards.
 pub fn repair(
     archive_path: &Path,
@@ -515,8 +528,8 @@ pub fn estimate_compressed_size(
 
     // Probe real compression on the unique sample and time it for accurate duration estimation.
     let probe_profile = match options.profile {
-        // Ultra takes longer on large samples; probe High + CM-Singularity adjustment when >96 KiB
-        Profile::Ultra if sample_raw.len() > 96 * 1024 => Profile::High,
+        // Ultra & Extreme take longer on large samples; probe High + density adjustment when >96 KiB
+        Profile::Ultra | Profile::Extreme if sample_raw.len() > 96 * 1024 => Profile::High,
         other => other,
     };
 
@@ -530,6 +543,12 @@ pub fn estimate_compressed_size(
             if options.profile == Profile::Ultra && probe_profile != Profile::Ultra && !store_bypass {
                 // CM-Singularity typically shaves ~3-5% beyond High on compressible data.
                 len = ((len as f64) * 0.96) as usize;
+            } else if options.profile == Profile::Extreme
+                && probe_profile != Profile::Extreme
+                && !store_bypass
+            {
+                // Extreme (16 MiB superblocks + Columnar/LZP + BWT-Range + Singularity-X) shaves further.
+                len = ((len as f64) * 0.89) as usize;
             }
             len
         }
@@ -539,6 +558,7 @@ pub fn estimate_compressed_size(
                 Profile::Balanced => 12,
                 Profile::High => 17,
                 Profile::Ultra => 19,
+                Profile::Extreme => 22,
             };
             codecs::zstd_codec::compress(&sample_raw, lvl)?.len()
         }
@@ -550,7 +570,7 @@ pub fn estimate_compressed_size(
                 Profile::Fast => 3,
                 Profile::Balanced => 6,
                 Profile::High => 8,
-                Profile::Ultra => 9,
+                Profile::Ultra | Profile::Extreme => 9,
             };
             let mut enc = GzEncoder::new(Vec::new(), Compression::new(lvl));
             let _ = enc.write_all(&sample_raw);
@@ -562,12 +582,18 @@ pub fn estimate_compressed_size(
                 Profile::Balanced => 5,
                 Profile::High => 6,
                 Profile::Ultra => 7,
+                Profile::Extreme => 9,
             };
             codecs::lzma_codec::compress(&sample_raw, preset)?.len()
         }
         ArchiveFormat::Zip => {
-            if options.profile == Profile::Ultra {
-                codecs::zstd_codec::compress(&sample_raw, 15)?.len()
+            if matches!(options.profile, Profile::Ultra | Profile::Extreme) {
+                let lvl = if options.profile == Profile::Extreme {
+                    19
+                } else {
+                    15
+                };
+                codecs::zstd_codec::compress(&sample_raw, lvl)?.len()
             } else {
                 use flate2::write::DeflateEncoder;
                 use flate2::Compression;
@@ -614,13 +640,14 @@ pub fn estimate_compressed_size(
     } else {
         probe_secs * (unique_total_bytes / sample_raw.len() as f64)
     };
-    if options.format == ArchiveFormat::Pboy
-        && options.profile == Profile::Ultra
-        && probe_profile != Profile::Ultra
-        && !store_bypass
-    {
-        // Account for CM-Singularity + parallel engine racing on compressible superblocks.
-        single_core_secs *= 2.4;
+    if options.format == ArchiveFormat::Pboy && !store_bypass {
+        if options.profile == Profile::Ultra && probe_profile != Profile::Ultra {
+            // Account for CM-Singularity + parallel engine racing on compressible superblocks.
+            single_core_secs *= 2.4;
+        } else if options.profile == Profile::Extreme && probe_profile != Profile::Extreme {
+            // Account for 16 MiB superblocks + parallel tournament + automatic deep verify.
+            single_core_secs *= 4.2;
+        }
     }
     let sb_size = options.profile.superblock_size() as f64;
     let num_sbs = (unique_total_bytes / sb_size).ceil().max(1.0);
@@ -656,11 +683,12 @@ pub fn benchmark_inputs(inputs: &[PathBuf]) -> Result<Vec<BenchmarkRow>> {
     let _ = std::fs::remove_dir_all(&tmp_root);
     std::fs::create_dir_all(&tmp_root)?;
 
-    let cases: [(&str, ArchiveFormat, Profile); 6] = [
+    let cases: [(&str, ArchiveFormat, Profile); 7] = [
         ("Packboy .pboy (Fast)", ArchiveFormat::Pboy, Profile::Fast),
         ("Packboy .pboy (Balanced)", ArchiveFormat::Pboy, Profile::Balanced),
         ("Packboy .pboy (High)", ArchiveFormat::Pboy, Profile::High),
         ("Packboy .pboy (Ultra ✦)", ArchiveFormat::Pboy, Profile::Ultra),
+        ("Packboy .pboy (Extreme ✦✦)", ArchiveFormat::Pboy, Profile::Extreme),
         ("Standard .tar.zst (Bal)", ArchiveFormat::TarZst, Profile::Balanced),
         ("Standard .zip (Deflate)", ArchiveFormat::Zip, Profile::Balanced),
     ];

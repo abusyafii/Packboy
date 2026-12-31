@@ -1,5 +1,7 @@
 pub mod bcj;
+pub mod columnar;
 pub mod deflate;
+pub mod lzp;
 pub mod shuffle;
 
 use crate::error::Result;
@@ -48,6 +50,8 @@ pub enum TransformKind {
     ShuffleDelta8 = 4,
     DeflatePrecomp = 5,
     BcjArm64 = 6,
+    ColumnarCsv = 7,
+    Lzp = 8,
 }
 
 impl TransformKind {
@@ -60,6 +64,8 @@ impl TransformKind {
             4 => Some(Self::ShuffleDelta8),
             5 => Some(Self::DeflatePrecomp),
             6 => Some(Self::BcjArm64),
+            7 => Some(Self::ColumnarCsv),
+            8 => Some(Self::Lzp),
             _ => None,
         }
     }
@@ -73,6 +79,8 @@ impl TransformKind {
             TransformKind::ShuffleDelta8 => "ShuffleDelta-8",
             TransformKind::DeflatePrecomp => "DeflatePrecomp",
             TransformKind::BcjArm64 => "BCJ-ARM64",
+            TransformKind::ColumnarCsv => "ColumnarCsv",
+            TransformKind::Lzp => "LZP",
         }
     }
 }
@@ -232,6 +240,19 @@ pub fn apply_preconditioning(
     }
 
     match analysis.class {
+        ContentClass::Text => {
+            if matches!(profile, Profile::High | Profile::Ultra | Profile::Extreme) {
+                if let Some(col) = columnar::forward_columnar(data) {
+                    return (TransformKind::ColumnarCsv, col);
+                }
+            }
+            if profile == Profile::Extreme {
+                if let Some(lzp_out) = lzp::forward_lzp(data) {
+                    return (TransformKind::Lzp, lzp_out);
+                }
+            }
+            (TransformKind::None, data.to_vec())
+        }
         ContentClass::Executable => match analysis.exec_arch {
             Some(ExecArch::Arm64) => (TransformKind::BcjArm64, bcj::forward_bcj_arm64(data)),
             _ => (TransformKind::BcjX86, bcj::forward_bcj_x86(data)),
@@ -265,5 +286,7 @@ pub fn revert_preconditioning(kind: TransformKind, data: &[u8]) -> Result<Vec<u8
         TransformKind::ShuffleDelta4 => Ok(shuffle::inverse_shuffle_delta(data, 4)),
         TransformKind::ShuffleDelta8 => Ok(shuffle::inverse_shuffle_delta(data, 8)),
         TransformKind::DeflatePrecomp => deflate::inverse_deflate_precomp(data),
+        TransformKind::ColumnarCsv => columnar::inverse_columnar(data),
+        TransformKind::Lzp => lzp::inverse_lzp(data),
     }
 }

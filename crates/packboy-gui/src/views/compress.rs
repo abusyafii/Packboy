@@ -149,8 +149,8 @@ pub fn view<'a>(app: &'a PackboyApp) -> Element<'a, Message> {
     let mut profile_row = row![].spacing(2);
     for p in Profile::ALL {
         profile_row = profile_row.push(
-            button(text(p.name()).size(12))
-                .padding([6, 11])
+            button(text(p.name()).size(11))
+                .padding([6, 8])
                 .style(theme::segment_button(app.profile == p))
                 .on_press(Message::SelectProfile(p)),
         );

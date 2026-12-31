@@ -453,10 +453,26 @@ pub fn verify_pboy_with_password(
     reporter: &ProgressReporter,
     cancel: &CancelToken,
 ) -> Result<IntegrityReport> {
+    verify_pboy_deep(archive_path, password, false, reporter, cancel)
+}
+
+/// Verifies header, footer, trailer, Merkle root, and every superblock's BLAKE3 integrity.
+///
+/// When `deep == true`, every healthy superblock is also decrypted (if encrypted), decompressed,
+/// inverse-preconditioned, and verified against its uncompressed `raw_blake3` in parallel batches
+/// inside RAM — guaranteeing zero silent codec/transform corruption without writing to disk.
+pub fn verify_pboy_deep(
+    archive_path: &Path,
+    password: Option<&str>,
+    deep: bool,
+    reporter: &ProgressReporter,
+    cancel: &CancelToken,
+) -> Result<IntegrityReport> {
     let loaded = load_archive_internal(archive_path, password)?;
     let header = loaded.header;
     let index = loaded.index;
     let diag = loaded.diag;
+    let cipher = loaded.cipher.as_ref();
 
     let ecc_enabled = (header.flags & FLAG_ECC_ENABLED) != 0;
     let encrypted = (header.flags & FLAG_ENCRYPTED) != 0;
@@ -507,6 +523,55 @@ pub fn verify_pboy_with_password(
         details.push("Archive Merkle root mismatch!".into());
     }
 
+    let engine_label = match (deep, encrypted) {
+        (true, true) => "Deep Decode + AEAD + BLAKE3",
+        (true, false) => "Deep Decode + BLAKE3",
+        (false, true) => "BLAKE3 + AEAD",
+        (false, false) => "BLAKE3",
+    };
+
+    // Bounded parallel batch for deep in-memory decode verification (caps RAM even on multi-GB archives).
+    const DEEP_BATCH_MAX_RAW_BYTES: usize = 64 * 1024 * 1024;
+    let mut deep_batch: Vec<RawDecodeJob<'_>> = Vec::new();
+    let mut deep_batch_raw_bytes = 0usize;
+
+    let flush_deep_batch = |batch: &mut Vec<RawDecodeJob<'_>>,
+                            batch_raw: &mut usize,
+                            healthy: &mut usize,
+                            corrupted: &mut usize,
+                            unrecoverable: &mut usize,
+                            details: &mut Vec<String>| {
+        if batch.is_empty() {
+            return;
+        }
+        let jobs = std::mem::take(batch);
+        *batch_raw = 0;
+        let results: Vec<(u32, Result<Vec<u8>>)> = jobs
+            .into_par_iter()
+            .map(|job| {
+                let id = job.sb.id;
+                match decode_staged_superblock(job, cipher) {
+                    Ok((_id, raw)) => (id, Ok(raw)),
+                    Err(e) => (id, Err(e)),
+                }
+            })
+            .collect();
+        for (id, res) in results {
+            match res {
+                Ok(_raw) => {
+                    *healthy += 1;
+                }
+                Err(e) => {
+                    *corrupted += 1;
+                    *unrecoverable += 1;
+                    details.push(format!(
+                        "Superblock #{id} FAILED deep decode/raw_blake3 verification: {e}"
+                    ));
+                }
+            }
+        }
+    };
+
     for sb in &index.superblocks {
         if cancel.is_cancelled() {
             return Err(PackboyError::Cancelled);
@@ -516,7 +581,26 @@ pub fn verify_pboy_with_password(
         let actual_hash = *blake3::hash(&payload).as_bytes();
 
         if actual_hash == sb.comp_blake3 {
-            healthy += 1;
+            if deep {
+                deep_batch_raw_bytes += sb.raw_len as usize;
+                deep_batch.push(RawDecodeJob {
+                    sb,
+                    payload,
+                    parity: None,
+                });
+                if deep_batch_raw_bytes >= DEEP_BATCH_MAX_RAW_BYTES || deep_batch.len() >= 4 {
+                    flush_deep_batch(
+                        &mut deep_batch,
+                        &mut deep_batch_raw_bytes,
+                        &mut healthy,
+                        &mut corrupted,
+                        &mut unrecoverable,
+                        &mut details,
+                    );
+                }
+            } else {
+                healthy += 1;
+            }
         } else {
             corrupted += 1;
             if let Some(ecc_rec) = &sb.ecc {
@@ -529,11 +613,36 @@ pub fn verify_pboy_with_password(
                     &sb.comp_blake3,
                     ecc_rec,
                 ) {
-                    Ok((_healed, _hp, bad_shards)) => {
-                        details.push(format!(
-                            "Superblock #{} corrupted ({bad_shards} shard(s) damaged) — RECOVERABLE via Reed-Solomon ECC",
-                            sb.id
-                        ));
+                    Ok((healed, _hp, bad_shards)) => {
+                        if deep {
+                            match decode_staged_superblock(
+                                RawDecodeJob {
+                                    sb,
+                                    payload: healed,
+                                    parity: None,
+                                },
+                                cipher,
+                            ) {
+                                Ok(_) => {
+                                    details.push(format!(
+                                        "Superblock #{} corrupted ({bad_shards} shard(s) damaged) — RECOVERABLE via Reed-Solomon ECC (deep decode OK)",
+                                        sb.id
+                                    ));
+                                }
+                                Err(e) => {
+                                    unrecoverable += 1;
+                                    details.push(format!(
+                                        "Superblock #{} ECC-healed payload FAILED deep decode: {e}",
+                                        sb.id
+                                    ));
+                                }
+                            }
+                        } else {
+                            details.push(format!(
+                                "Superblock #{} corrupted ({bad_shards} shard(s) damaged) — RECOVERABLE via Reed-Solomon ECC",
+                                sb.id
+                            ));
+                        }
                     }
                     Err(e) => {
                         unrecoverable += 1;
@@ -560,11 +669,7 @@ pub fn verify_pboy_with_password(
             bytes_total: total_bytes,
             bytes_written: 0,
             dedup_saved_bytes: index.stats.dedup_saved_bytes,
-            active_engine: if encrypted {
-                "BLAKE3 + AEAD".into()
-            } else {
-                "BLAKE3".into()
-            },
+            active_engine: engine_label.into(),
             chunks_total: index.stats.chunks_total,
             chunks_unique: index.stats.chunks_unique,
             throughput_bps: 0.0,
@@ -572,14 +677,27 @@ pub fn verify_pboy_with_password(
         });
     }
 
+    flush_deep_batch(
+        &mut deep_batch,
+        &mut deep_batch_raw_bytes,
+        &mut healthy,
+        &mut corrupted,
+        &mut unrecoverable,
+        &mut details,
+    );
+
     reporter.emit(ProgressSnapshot {
         stage: Stage::Completed,
-        current_item: "Verification finished".into(),
+        current_item: if deep {
+            "Deep decode verification finished".into()
+        } else {
+            "Verification finished".into()
+        },
         bytes_processed: total_bytes,
         bytes_total: total_bytes,
         bytes_written: 0,
         dedup_saved_bytes: index.stats.dedup_saved_bytes,
-        active_engine: "BLAKE3".into(),
+        active_engine: engine_label.into(),
         chunks_total: index.stats.chunks_total,
         chunks_unique: index.stats.chunks_unique,
         throughput_bps: 0.0,

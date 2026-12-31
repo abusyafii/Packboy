@@ -30,6 +30,7 @@ enum CliProfile {
     Balanced,
     High,
     Ultra,
+    Extreme,
 }
 
 impl From<CliProfile> for Profile {
@@ -39,6 +40,7 @@ impl From<CliProfile> for Profile {
             CliProfile::Balanced => Profile::Balanced,
             CliProfile::High => Profile::High,
             CliProfile::Ultra => Profile::Ultra,
+            CliProfile::Extreme => Profile::Extreme,
         }
     }
 }
@@ -93,7 +95,7 @@ enum Commands {
         #[arg(short, long)]
         output: Option<PathBuf>,
 
-        /// Compression profile (fast, balanced, high, ultra)
+        /// Compression profile (fast, balanced, high, ultra, extreme)
         #[arg(short, long, value_enum, default_value_t = CliProfile::Balanced)]
         profile: CliProfile,
 
@@ -211,6 +213,10 @@ enum Commands {
         /// Archive file to verify
         archive: PathBuf,
 
+        /// Full deep verification: decrypt, decompress, revert transforms, and verify raw BLAKE3 of every superblock in RAM
+        #[arg(long)]
+        deep: bool,
+
         /// Password for encrypted .pboy archives (or set PACKBOY_PASSWORD env)
         #[arg(long)]
         password: Option<String>,
@@ -240,7 +246,7 @@ enum Commands {
         #[arg(required = true)]
         inputs: Vec<PathBuf>,
 
-        /// Compression profile (fast, balanced, high, ultra)
+        /// Compression profile (fast, balanced, high, ultra, extreme)
         #[arg(short, long, value_enum, default_value_t = CliProfile::Balanced)]
         profile: CliProfile,
 
@@ -744,30 +750,46 @@ fn run() -> packboy_core::error::Result<()> {
 
         Commands::Verify {
             archive,
+            deep,
             password,
             password_file,
         } => {
             let resolved_pw = resolve_open_password(&archive, password, password_file)?;
             println!(
-                "{} Verifying {}...",
+                "{} {} {}...",
                 style("◈ Packboy").cyan().bold(),
+                if deep {
+                    "Deep verifying (full in-memory decode + BLAKE3)"
+                } else {
+                    "Verifying"
+                },
                 archive.display()
             );
             let (pb, reporter) = make_progress_bar();
-            let report = packboy_core::verify_with_password(
-                &archive,
-                resolved_pw.as_deref(),
-                &reporter,
-                &cancel,
-            )?;
+            let report = if deep {
+                packboy_core::verify_deep(
+                    &archive,
+                    resolved_pw.as_deref(),
+                    &reporter,
+                    &cancel,
+                )?
+            } else {
+                packboy_core::verify_with_password(
+                    &archive,
+                    resolved_pw.as_deref(),
+                    &reporter,
+                    &cancel,
+                )?
+            };
             pb.finish_and_clear();
 
             if report.is_healthy() {
                 println!(
-                    "  {} Archive is 100% healthy ({}/{} superblocks + header/footer/trailer BLAKE3 verified, ECC: {}, Encrypted: {}).",
+                    "  {} Archive is 100% healthy ({}/{} superblocks{} + header/footer/trailer BLAKE3 verified, ECC: {}, Encrypted: {}).",
                     style("✓ VERIFIED:").green().bold(),
                     report.healthy_superblocks,
                     report.total_superblocks,
+                    if deep { " deep-decoded" } else { "" },
                     if report.ecc_enabled { "ON" } else { "OFF" },
                     if report.encrypted { "YES" } else { "NO" }
                 );

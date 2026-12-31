@@ -27,7 +27,7 @@ pub fn compress_tar_gz(
         Profile::Fast => 3,
         Profile::Balanced => 6,
         Profile::High => 8,
-        Profile::Ultra => 9,
+        Profile::Ultra | Profile::Extreme => 9,
     };
 
     if let Some(parent) = output_path.parent() {

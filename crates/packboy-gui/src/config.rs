@@ -71,6 +71,7 @@ impl AppSettings {
                         "Fast" => Profile::Fast,
                         "High" => Profile::High,
                         "Ultra" => Profile::Ultra,
+                        "Extreme" => Profile::Extreme,
                         _ => Profile::Balanced,
                     };
                 }
